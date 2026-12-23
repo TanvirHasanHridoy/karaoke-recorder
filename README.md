@@ -77,6 +77,11 @@ The [guide](docs/GUIDE.md) explains every control.
 Plain JavaScript, no build step. Run the unit tests with `npm test` (Node 22 or later).
 See [how it works and how to test it](docs/DEVELOPMENT.md).
 
+## License
+
+The code of this project is available under the [MIT License](LICENSE). It covers the code only: it gives you no rights
+to any song, video or other content you use it with. The parts below keep their own licenses.
+
 ## Credits
 
 | Part | License |
@@ -86,8 +91,6 @@ See [how it works and how to test it](docs/DEVELOPMENT.md).
 | [Mediabunny](https://github.com/Vanilagy/mediabunny), video files | [MPL 2.0](extension/lib/LICENSE-mediabunny.txt) |
 | [Figtree](https://github.com/erikdkennedy/figtree), font | [SIL Open Font License](extension/fonts/OFL-Figtree.txt) |
 | [Lucide](https://lucide.dev), icons | [ISC](extension/icons/LICENSE-Lucide.txt) |
-
-These parts keep their own licenses.
 
 ## Disclaimer
 
