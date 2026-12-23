@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Render check</title>
+    <style>
+      body { font: 14px/1.5 system-ui, sans-serif; padding: 20px; }
+      .pass { color: #067647; }
+      .fail { color: #b42318; font-weight: 600; }
+    </style>
+  </head>
+  <body>
+    <h1>Effect rendering check</h1>
+    <pre id="out">Running…</pre>
+    <script type="module">
+      import { PRESETS, buildVoiceChain, presetControls } from '../../extension/effects.js';
+      import { renderTake } from '../../extension/render.js';
+      import { reduceNoise, noiseGate } from '../../extension/dsp.js';
+      import { PreviewPlayer } from '../../extension/preview.js';
+
+      const cleanVoice = (x, sr) => noiseGate(reduceNoise(x, sr, 0.5), sr);
+      const sr = 48000;
+      const secs = 4;
+      const n = sr * secs;
+      const lines = [];
+      const results = { pass: 0, fail: 0 };
+      const check = (ok, msg) => {
+        results[ok ? 'pass' : 'fail']++;
+        lines.push(`${ok ? 'PASS' : 'FAIL'}  ${msg}`);
+      };
+      const rms = (a, s, e) => {
+        let t = 0;
+        for (let i = Math.round(s * sr); i < Math.round(e * sr); i++) t += a[i] * a[i];
+        return Math.sqrt(t / ((e - s) * sr));
+      };
+      const db = (v) => (20 * Math.log10(v + 1e-12));
+
+      // Take: music = quiet 220 Hz in both channels; voice = short 440 Hz phrase 0.5–1.0 s + hiss.
+      let seed = 3;
+      const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+      const left = new Float32Array(n), right = new Float32Array(n), voice = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / sr;
+        left[i] = right[i] = 0.1 * Math.sin(2 * Math.PI * 220 * t);
+        voice[i] = (t > 0.5 && t < 1.0 ? 0.4 * Math.sin(2 * Math.PI * 440 * t) : 0) + 0.01 * (rand() * 2 - 1);
+      }
+      const take = { left, right, voice, sampleRate: sr };
+
+      try {
+        let t0 = performance.now();
+        const cleaned = cleanVoice(voice, sr);
+        lines.push(`clean-up of ${secs}s voice: ${(performance.now() - t0).toFixed(0)} ms`);
+        check(db(rms(cleaned, 2, 3.5)) < db(rms(voice, 2, 3.5)) - 20, `clean-up: pause ${db(rms(voice, 2, 3.5)).toFixed(1)} → ${db(rms(cleaned, 2, 3.5)).toFixed(1)} dB`);
+
+        for (const id of Object.keys(PRESETS)) {
+          t0 = performance.now();
+          const voiceOnly = await renderTake(take, { lead: cleaned }, { kind: 'voice', preset: id });
+          const ms = performance.now() - t0;
+          const [l, r] = voiceOnly;
+          const finite = l.every(Number.isFinite) && r.every(Number.isFinite);
+          let peak = 0;
+          for (let i = 0; i < l.length; i++) peak = Math.max(peak, Math.abs(l[i]), Math.abs(r[i]));
+          const body = db(rms(l, 0.6, 0.9));
+          const tail = db(rms(l, 1.1, 1.4)); // after the phrase ends
+          const hasWet = !!(PRESETS[id].reverb || PRESETS[id].echo);
+          check(finite && peak <= 0.981 && body > -40, `${id}: voice-only renders (peak ${peak.toFixed(2)}, body ${body.toFixed(1)} dB, ${ms.toFixed(0)} ms)`);
+          check(hasWet ? tail > body - 40 : tail < body - 40, `${id}: tail after phrase ${tail.toFixed(1)} dB (${hasWet ? 'should ring on' : 'should be quiet'})`);
+
+          const mix = await renderTake(take, { lead: cleaned }, { kind: 'mix', preset: id, musicVolume: 1, voiceVolume: 1 });
+          const musicOnly = db(rms(mix[0], 3, 3.9));
+          check(Math.abs(musicOnly - db(0.1 / Math.SQRT2)) < 1.5, `${id}: music level in mix ${musicOnly.toFixed(1)} dB`);
+        }
+
+        // Effect amount 0 = no reverb tail.
+        const dry = await renderTake(take, { lead: cleaned }, { kind: 'voice', preset: 'hall', controls: { reverb: 0 } });
+        const wet = await renderTake(take, { lead: cleaned }, { kind: 'voice', preset: 'hall', controls: { reverb: 1 } });
+        check(rms(wet[0], 1.1, 1.4) > rms(dry[0], 1.1, 1.4) * 10, 'the Reverb control sets the reverb level');
+        const added = await renderTake(take, { lead: cleaned }, { kind: 'voice', preset: 'natural', controls: { reverb: 0.6 } });
+        const none = await renderTake(take, { lead: cleaned }, { kind: 'voice', preset: 'natural' });
+        const [withIt, without] = [added, none].map((c) => db(rms(c[0], 1.1, 1.4)));
+        check(withIt > without + 12, `reverb can be added to a preset without any (tail ${without.toFixed(1)} → ${withIt.toFixed(1)} dB)`);
+
+        // Tone controls, measured on hiss: low and high bands.
+        const hiss = new Float32Array(n).map(() => 0.05 * (rand() * 2 - 1));
+        const band = async (controls, type, frequency) => {
+          const [l, r] = await renderTake({ ...take }, { lead: hiss }, { kind: 'voice', preset: 'natural', controls, keepLevel: true });
+          const ctx = new OfflineAudioContext(1, n, sr);
+          const b = new AudioBuffer({ numberOfChannels: 1, length: n, sampleRate: sr });
+          b.copyToChannel(l, 0);
+          const src = new AudioBufferSourceNode(ctx, { buffer: b });
+          src.connect(new BiquadFilterNode(ctx, { type, frequency })).connect(ctx.destination);
+          src.start();
+          return db(rms((await ctx.startRendering()).getChannelData(0), 1, 3.5));
+        };
+        const warm = (await band({ warmth: 1 }, 'lowpass', 150)) - (await band({}, 'lowpass', 150));
+        const bright = (await band({ brightness: 1 }, 'highpass', 9000)) - (await band({}, 'highpass', 9000));
+        check(warm > 4 && bright > 4, `Warmth lifts the lows (+${warm.toFixed(1)} dB), Brightness lifts the highs (+${bright.toFixed(1)} dB)`);
+
+        const wide = await renderTake(take, { lead: cleaned }, { kind: 'voice', preset: 'natural', controls: { doubling: 1 } });
+        const side = (c) => rms(c[0].map((v, i) => v - c[1][i]), 0.6, 0.9);
+        const plain = await renderTake(take, { lead: cleaned }, { kind: 'voice', preset: 'natural' });
+        check(side(plain) < 1e-6 && side(wide) > 0.01, 'Doubling spreads copies of the voice left and right');
+
+        const second = new Float32Array(n);
+        for (let i = sr * 2; i < sr * 3; i++) second[i] = 0.3 * Math.sin((2 * Math.PI * 660 * i) / sr);
+        const withHarmony = await renderTake(take, { lead: cleaned, harmony: second }, { kind: 'voice', preset: 'natural', harmonyVolume: 0.5 });
+        check(db(rms(withHarmony[0], 2.2, 2.8)) > -25 && Math.abs(presetControls('hall').reverb - 0.6) < 1e-9, 'a harmony is mixed in');
+
+        // Echo: a repeat about 0.32 s after a click.
+        const click = new Float32Array(n);
+        click[sr] = 0.9;
+        const echoed = (await renderTake(take, { lead: click }, { kind: 'voice', preset: 'echo' }))[0];
+        const around = (t) => rms(echoed, t - 0.01, t + 0.01);
+        check(around(1.32) > around(1.2) * 1.5, `echo repeat at +320 ms (${db(around(1.32)).toFixed(1)} vs ${db(around(1.2)).toFixed(1)} dB between)`);
+
+        // Voice timing: rendering keeps the offset.
+        const shifted = (await renderTake(take, { lead: click }, { kind: 'voice', preset: 'natural', voiceOffsetMs: 100 }))[0];
+        let maxAt = 0;
+        for (let i = 1; i < shifted.length; i++) if (Math.abs(shifted[i]) > Math.abs(shifted[maxAt])) maxAt = i;
+        check(Math.abs(maxAt / sr - 0.9) < 0.002, `voice timing +100 ms moves the click to ${(maxAt / sr).toFixed(3)} s (want ~0.900)`);
+
+        // Preview player (run on an offline context so it is deterministic).
+        const toBuf = (ctx, chans) => {
+          const b = new AudioBuffer({ numberOfChannels: chans.length, length: chans[0].length, sampleRate: sr });
+          chans.forEach((d, c) => b.copyToChannel(d, c));
+          return b;
+        };
+        const silent = new Float32Array(2 * sr);
+        const click2 = new Float32Array(2 * sr);
+        click2[sr] = 0.9;
+        const peakTime = (a) => {
+          let at = 0;
+          for (let i = 1; i < a.length; i++) if (Math.abs(a[i]) > Math.abs(a[at])) at = i;
+          return at / sr;
+        };
+        {
+          const ctx = new OfflineAudioContext({ numberOfChannels: 2, length: 2 * sr, sampleRate: sr });
+          const p = new PreviewPlayer(ctx);
+          p.load(toBuf(ctx, [silent, silent]), toBuf(ctx, [click2]));
+          p.update({ preset: 'natural', voiceOffsetMs: 100 });
+          p.play();
+          const out = (await ctx.startRendering()).getChannelData(0);
+          // click at 1.0 s, moved 100 ms earlier, + 30 ms scheduling, + 6 ms output limiter
+          // (the limiter delays music and voice equally, so sync is unaffected)
+          check(Math.abs(peakTime(out) - 0.936) < 0.003, `preview: voice timing applied (click at ${peakTime(out).toFixed(3)} s, want ~0.936)`);
+        }
+        {
+          const ctx = new OfflineAudioContext({ numberOfChannels: 2, length: 2 * sr, sampleRate: sr });
+          const p = new PreviewPlayer(ctx);
+          p.load(toBuf(ctx, [silent, silent]), toBuf(ctx, [click2]));
+          p.update({ preset: 'natural' });
+          p.play();
+          p.update({ preset: 'hall', controls: { reverb: 0.9 } }); // switch effect while playing
+          const out = (await ctx.startRendering()).getChannelData(0);
+          check(rms(out, 1.2, 1.8) > 1e-4, `preview: effect switched while playing reaches the voice (tail ${db(rms(out, 1.2, 1.8)).toFixed(1)} dB)`);
+        }
+        {
+          const ctx = new OfflineAudioContext({ numberOfChannels: 2, length: 2 * sr, sampleRate: sr });
+          const p = new PreviewPlayer(ctx);
+          p.load(toBuf(ctx, [silent, silent]), toBuf(ctx, [click2]));
+          p.update({ preset: 'natural' });
+          p.seek(0.5);
+          p.play();
+          const out = (await ctx.startRendering()).getChannelData(0);
+          check(Math.abs(peakTime(out) - 0.536) < 0.003, `preview: seek to 0.5 s plays the click at ${peakTime(out).toFixed(3)} s (want ~0.536)`);
+        }
+        {
+          // Play from song time 0.5 s (starts at context time 0.03 s), pause at context time 0.3 s
+          // = song time ~0.77 s. The click (song time 1.0 s) must never play.
+          const ctx = new OfflineAudioContext({ numberOfChannels: 2, length: 2 * sr, sampleRate: sr });
+          const p = new PreviewPlayer(ctx);
+          p.load(toBuf(ctx, [silent, silent]), toBuf(ctx, [click2]));
+          p.update({ preset: 'natural' });
+          p.seek(0.5);
+          p.play();
+          let pausedAt = null;
+          ctx.suspend(0.3).then(() => {
+            p.pause();
+            pausedAt = p.currentTime();
+            ctx.resume();
+          });
+          const out = (await ctx.startRendering()).getChannelData(0);
+          check(!p.playing && Math.abs(pausedAt - 0.77) < 0.01 && rms(out, 0.3, 2) === 0,
+            `preview: pause stops playback and keeps the position (${pausedAt?.toFixed(3)} s, want ~0.770)`);
+        }
+
+        // Live chain builds and can be rebuilt on a real-time context.
+        const ctx = new AudioContext();
+        for (const id of Object.keys(PRESETS)) buildVoiceChain(ctx, id, { reverb: 0.5, echo: 0.5, doubling: 0.5 }).dispose();
+        await ctx.close();
+        check(true, 'live chains build for every preset');
+
+        // 5-minute take timing.
+        const big = { left: new Float32Array(sr * 300), right: new Float32Array(sr * 300), voice: new Float32Array(sr * 300).map(() => 0.01 * (rand() * 2 - 1)), sampleRate: sr };
+        t0 = performance.now();
+        const bigClean = cleanVoice(big.voice, sr);
+        const t1 = performance.now();
+        await renderTake(big, { lead: bigClean }, { kind: 'mix', preset: 'hall' });
+        const t2 = performance.now();
+        lines.push(`5-minute take: clean-up ${(t1 - t0).toFixed(0)} ms, hall mix render ${(t2 - t1).toFixed(0)} ms`);
+      } catch (err) {
+        check(false, `error: ${err.stack || err}`);
+      }
+
+      lines.push(`\n${results.pass} passed, ${results.fail} failed`);
+      const out = document.getElementById('out');
+      out.textContent = lines.join('\n');
+      out.className = results.fail ? 'fail' : 'pass';
+      document.title = results.fail ? 'FAILED' : 'PASSED';
+    </script>
+  </body>
+</html>

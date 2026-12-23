@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Karaoke Recorder</title>
+    <link rel="icon" href="icons/icon-32.png" />
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body data-view="record" data-state="offline">
+    <!-- Icons: Lucide (ISC License, see icons/LICENSE-Lucide.txt) -->
+    <svg class="sprite" aria-hidden="true">
+      <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 19v3M19 10v2a7 7 0 0 1-14 0v-2" /><rect x="9" y="2" width="6" height="13" rx="3" /></symbol>
+      <symbol id="i-music" viewBox="0 0 24 24"><path d="M21 16V3a1 1 0 0 0-1.28-.96l-10 2.917a1 1 0 0 0-.72.96V19" /><circle cx="18" cy="16" r="3" /><circle cx="6" cy="19" r="3" /></symbol>
+      <symbol id="i-headphones" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3" /></symbol>
+      <symbol id="i-rewind" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5" /></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M10 11v6M14 11v6M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></symbol>
+      <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" /></symbol>
+      <symbol id="i-timer" viewBox="0 0 24 24"><path d="M10 2h4M12 14l3-3" /><circle cx="12" cy="14" r="8" /></symbol>
+    </svg>
+
+    <header class="top">
+      <img src="icons/logo.svg" width="28" height="28" alt="" />
+      <h1>Karaoke Recorder</h1>
+    </header>
+
+    <div id="tabs" class="tabs" role="group" aria-label="View" hidden>
+      <button id="tabRecord" type="button" aria-pressed="true">Record</button>
+      <button id="tabTake" type="button" aria-pressed="false">Your take</button>
+      <button id="tabSaved" type="button" aria-pressed="false">Saved</button>
+    </div>
+
+    <main>
+      <p id="connectError" class="error" role="alert" hidden></p>
+      <p id="saveError" class="error" role="alert" hidden></p>
+
+      <section class="welcome">
+        <img src="icons/logo.svg" width="72" height="72" alt="" />
+        <h2>Pick a song to sing</h2>
+        <ol>
+          <li>Open a karaoke video on YouTube.</li>
+          <li>Click the yellow microphone in Chrome's toolbar. If you can't see it, look under the puzzle icon.</li>
+        </ol>
+        <button id="findSongs" class="btn primary">Find karaoke videos</button>
+      </section>
+
+      <section class="card setup">
+        <div class="song">
+          <div class="thumb"><svg class="icon"><use href="#i-music" /></svg><img id="songThumb" alt="" hidden /></div>
+          <p id="tabTitle" class="song-title"></p>
+        </div>
+
+        <div id="micPermission" class="permission" hidden>
+          <p>Allow your microphone so the extension can record you.</p>
+          <button id="grantMic" class="btn primary">Allow microphone</button>
+        </div>
+        <div id="micRow" class="mic">
+          <svg class="icon"><use href="#i-mic" /></svg>
+          <select id="micSelect" aria-label="Microphone"></select>
+          <svg class="icon chevron"><use href="#i-chevron" /></svg>
+          <div class="meter" aria-hidden="true"><div id="voiceLevel" class="meter-fill"></div></div>
+        </div>
+      </section>
+
+      <section class="live">
+        <div id="timer" class="timer">0:00</div>
+        <canvas id="liveWave" class="wave" aria-hidden="true"></canvas>
+      </section>
+
+      <section class="card player">
+        <p class="take-title"><span id="takeTitle"></span></p>
+        <div id="seekWrap" class="seek">
+          <canvas id="takeWave" class="wave" aria-hidden="true"></canvas>
+          <input type="range" id="seek" min="0" max="1" step="0.01" value="0" aria-label="Position in your take" />
+          <div id="part" class="part">
+            <div id="partFill" class="part-fill"></div>
+            <input type="range" id="partFrom" min="0" max="1" step="0.1" value="0" aria-label="Start of the part to redo" />
+            <input type="range" id="partTo" min="0" max="1" step="0.1" value="1" aria-label="End of the part to redo" />
+          </div>
+        </div>
+        <div class="transport">
+          <span id="position" class="time">0:00</span>
+          <button id="playBtn" class="play" aria-label="Play" disabled>
+            <svg id="playIcon" viewBox="0 0 24 24"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z" /></svg>
+            <svg id="pauseIcon" viewBox="0 0 24 24" hidden><rect x="5" y="4" width="5" height="16" rx="1.5" /><rect x="14" y="4" width="5" height="16" rx="1.5" /></svg>
+          </button>
+          <span id="takeLength" class="time end">0:00</span>
+        </div>
+        <p id="buildingNote" class="hint center" role="status" hidden></p>
+
+        <div class="redo-start">
+          <button id="redoBtn" class="btn small"><svg class="icon"><use href="#i-mic" /></svg>Redo a part</button>
+          <button id="undoBtn" class="btn small" hidden><svg class="icon"><use href="#i-undo" /></svg>Undo last redo</button>
+        </div>
+        <div class="redo-choose">
+          <p><strong id="partLabel"></strong></p>
+          <p class="hint">Drag on the waveform to mark the part. You hear 4 seconds before it, then sing.</p>
+          <div class="pair">
+            <button id="redoGo" class="btn small record-part"><i class="rec-dot"></i>Record this part</button>
+            <button id="redoClose" class="btn small">Cancel</button>
+          </div>
+        </div>
+        <p id="redoCue" class="redo-cue" role="status"></p>
+        <p id="redoError" class="error" role="alert" hidden></p>
+      </section>
+
+      <section class="effects">
+        <h2>Voice effect</h2>
+        <div id="presets" class="presets" role="group" aria-label="Voice effect"></div>
+        <details class="more">
+          <summary>Fine-tune the sound<svg class="icon"><use href="#i-chevron" /></svg></summary>
+          <label class="slider">
+            <span>Reverb</span><output id="reverbOut"></output>
+            <input type="range" id="reverb" min="0" max="100" step="5" value="0" />
+          </label>
+          <label class="slider">
+            <span>Echo</span><output id="echoOut"></output>
+            <input type="range" id="echo" min="0" max="100" step="5" value="0" />
+          </label>
+          <label class="slider">
+            <span>Warmth</span><output id="warmthOut"></output>
+            <input type="range" id="warmth" min="-100" max="100" step="5" value="0" data-zero="0" />
+          </label>
+          <label class="slider">
+            <span>Brightness</span><output id="brightnessOut"></output>
+            <input type="range" id="brightness" min="-100" max="100" step="5" value="0" data-zero="0" />
+          </label>
+          <label class="slider">
+            <span>Doubling</span><output id="doublingOut"></output>
+            <input type="range" id="doubling" min="0" max="100" step="5" value="0" />
+          </label>
+          <p class="hint">Doubling sounds like you sang the part twice.</p>
+        </details>
+      </section>
+
+      <section class="options">
+        <label class="option">
+          <svg class="icon"><use href="#i-timer" /></svg>
+          <span>Count down 3, 2, 1 before recording</span>
+          <input type="checkbox" role="switch" id="countdown" checked />
+        </label>
+        <label class="option">
+          <svg class="icon"><use href="#i-rewind" /></svg>
+          <span>Start the video from the beginning</span>
+          <input type="checkbox" role="switch" id="restartVideo" checked />
+        </label>
+        <label class="option">
+          <svg class="icon"><use href="#i-headphones" /></svg>
+          <span>Hear myself while singing<small>Not for Bluetooth headphones, the delay is too long</small></span>
+          <input type="checkbox" role="switch" id="monitor" />
+        </label>
+        <p class="hint">Wear headphones, so the mic records you and not the music.</p>
+      </section>
+
+      <section class="tune">
+        <h2>Pitch</h2>
+        <label class="slider">
+            <span>Correct my notes</span><output id="pitchAmountOut"></output>
+            <input type="range" id="pitchAmount" min="0" max="100" step="5" value="0" />
+          </label>
+        <div class="row">
+          <label for="pitchKey">Song key</label>
+          <div class="select">
+            <select id="pitchKey"></select>
+            <svg class="icon"><use href="#i-chevron" /></svg>
+          </div>
+        </div>
+        <p id="keyNote" class="hint" hidden>Not sure about this song's key, so any note counts as right. Choose the key if you know it.</p>
+        <h3 id="harmonyLabel">Harmony</h3>
+        <div id="harmony" class="segments" role="group" aria-labelledby="harmonyLabel">
+          <button type="button" data-value="off">Off</button>
+          <button type="button" data-value="above">Higher</button>
+          <button type="button" data-value="below">Lower</button>
+          <button type="button" data-value="octave">Octave</button>
+        </div>
+        <div id="harmonyRow">
+          <label class="slider">
+            <span>Harmony volume</span><output id="harmonyVolumeOut"></output>
+            <input type="range" id="harmonyVolume" min="0" max="100" step="5" value="50" />
+          </label>
+        </div>
+      </section>
+
+      <section class="tune">
+        <div class="heading">
+          <h2>Volume</h2>
+          <button id="balanceBtn" class="btn small"><span>Auto balance</span></button>
+        </div>
+        <label class="slider">
+            <span><i class="key voice"></i>Your voice</span><output id="voiceVolumeOut"></output>
+            <input type="range" id="voiceVolume" min="0" max="400" step="1" value="100" />
+          </label>
+        <label class="slider">
+            <span><i class="key music"></i>Music</span><output id="musicVolumeOut"></output>
+            <input type="range" id="musicVolume" min="0" max="150" step="1" value="100" />
+          </label>
+        <p id="balanceNote" class="hint" role="status" hidden></p>
+      </section>
+
+      <section class="tune">
+        <details class="more">
+          <summary>Background noise<svg class="icon"><use href="#i-chevron" /></svg></summary>
+          <div id="noiseMode" class="segments" role="group" aria-label="Noise removal method">
+            <button type="button" data-value="standard">Standard</button>
+            <button type="button" data-value="ai">AI</button>
+          </div>
+          <p id="noiseHint" class="hint"></p>
+          <label class="slider">
+            <span>Remove noise</span><output id="noiseReductionOut"></output>
+            <input type="range" id="noiseReduction" min="0" max="100" step="5" value="50" />
+          </label>
+          <label class="option">
+            <svg class="icon"><use href="#i-mic" /></svg>
+            <span>Quiet the mic between lines</span>
+            <input type="checkbox" role="switch" id="gate" checked />
+          </label>
+        </details>
+        <details class="more">
+          <summary>Timing<svg class="icon"><use href="#i-chevron" /></svg></summary>
+          <label class="slider">
+            <span>Move my voice earlier</span><output id="offsetOut"></output>
+            <input type="range" id="offset" min="-100" max="600" step="1" value="0" data-zero="0" />
+          </label>
+          <button id="measureBtn" class="btn small"><svg class="icon"><use href="#i-timer" /></svg>Measure delay</button>
+          <p id="measureNote" class="hint" role="status">
+            Voice sounds late? Hold a headphone to the mic and measure. It takes about 5 seconds.
+          </p>
+        </details>
+      </section>
+
+      <section class="saved">
+        <ul id="savedList" class="saved-list"></ul>
+        <p id="savedNote" class="hint"></p>
+      </section>
+    </main>
+
+    <footer class="dock">
+      <p id="recordError" class="error" role="alert" hidden></p>
+      <div class="dock-record">
+        <button id="recordBtn" class="btn record" disabled><i class="rec-dot"></i><span id="recordLabel">Record</span></button>
+        <p id="replaceNote" class="hint center" hidden>Your last take is kept under Saved.</p>
+      </div>
+      <button id="redoCancel" class="btn dock-redo">Cancel</button>
+      <div class="dock-take">
+        <button id="downloadMix" class="btn primary"><svg class="icon"><use href="#i-download" /></svg><span>Download</span></button>
+        <button id="downloadVoice" class="btn"><span>Voice only</span></button>
+        <div class="select">
+          <select id="format" aria-label="File type"><option value="mp3">MP3</option><option value="wav">WAV</option></select>
+          <svg class="icon"><use href="#i-chevron" /></svg>
+        </div>
+      </div>
+    </footer>
+
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>

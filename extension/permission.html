@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Karaoke Recorder: microphone access</title>
+    <link rel="icon" href="icons/icon-32.png" />
+    <link rel="stylesheet" href="sidepanel.css" />
+    <style>
+      body { align-items: center; justify-content: center; padding: 24px; font-size: 16px; }
+      main { flex: none; display: block; max-width: 400px; padding: 0 0 8vh; text-align: center; }
+      h1 { margin: 22px 0 10px; font-size: 26px; letter-spacing: -0.02em; }
+      main p { color: var(--muted); }
+      .btn { margin: 24px 0 16px; padding: 0 24px; }
+      #result { min-height: 3em; font-size: 14px; }
+      #result.error { color: var(--error); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <img src="icons/logo.svg" width="88" height="88" alt="" />
+      <h1>Allow your microphone</h1>
+      <p>Karaoke Recorder needs it to record your singing. Your recordings stay on this computer.</p>
+      <button id="allow" class="btn primary">Allow microphone</button>
+      <p id="result" role="status"></p>
+    </main>
+    <script src="permission.js"></script>
+  </body>
+</html>

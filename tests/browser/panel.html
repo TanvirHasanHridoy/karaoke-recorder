@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <base href="/extension/" />
+    <title>Side panel with a fake engine</title>
+    <link rel="stylesheet" href="/extension/sidepanel.css" />
+    
+  </head>
+  <body>
+    <script type="module">
+      // Fake extension APIs + engine, to look at the side panel outside the extension.
+      // ?state=empty | ready | nomic | recording | oldtake (from another song) | take (default)
+      // ?state=live: the real engine, with a synthetic singer and generated music. Click Start first.
+      const mode = new URLSearchParams(location.search).get('state') || 'take';
+      window.sent = [];
+      let playing = false;
+      let position = 42;
+      let recording = mode === 'recording';
+      const fonts = document.fonts;
+      navigator.permissions.query = async () => ({ state: mode === 'nomic' ? 'prompt' : 'granted', onchange: null });
+      navigator.mediaDevices.enumerateDevices = async () => [
+        { kind: 'audioinput', deviceId: 'default', label: 'Default - Headset Microphone' },
+        { kind: 'audioinput', deviceId: 'usb', label: 'USB Condenser Mic' },
+      ];
+      window.chrome = {
+        runtime: {
+          sendMessage: async (msg) => {
+            if (msg.type !== 'status') window.sent.push(msg);
+            if (live) return live(msg);
+            if (msg.type === 'listTakes') return { ok: true, takes: [] };
+            if (msg.type === 'autoBalance') return { ok: true, voiceVolume: 1.4, musicVolume: 1 };
+            if (msg.type === 'previewPlay') playing = true;
+            if (msg.type === 'previewPause') playing = false;
+            if (msg.type === 'previewSeek') position = msg.position;
+            if (msg.type === 'measureLatency') return { ok: true, latencyMs: 142, heard: 6 };
+            if (msg.type === 'waveform') {
+              const wave = (f, gate) => Array.from({ length: msg.bars }, (_, i) => (gate && i % 18 < 5 ? 0.01 : 0.45 + 0.35 * Math.sin(i * f) + 0.2 * Math.sin(i * f * 3.7)));
+              return { ok: true, takeId: 1, music: wave(0.5), voice: wave(0.9, true) };
+            }
+            if (msg.type === 'export') return { ok: true, url: 'data:audio/wav;base64,', title: 'My Song (Karaoke Version) - YouTube' };
+            if (msg.type !== 'status') return { ok: true };
+            if (mode === 'empty') return { ok: false, error: 'Not connected.' };
+            return {
+              ok: true, attached: true, tabId: 1, title: 'My Song (Karaoke Version) - YouTube',
+              micOpen: true, monitor: false, recording, measuring: false, elapsed: 83.4,
+              musicLevel: 0.3 + 0.3 * Math.random(), voiceLevel: 0.2 + 0.6 * Math.random(), hasTake: mode === 'take' || mode === 'oldtake', takeId: 1,
+              takeTitle: mode === 'oldtake' ? 'Another Song - YouTube' : 'My Song (Karaoke Version) - YouTube', takeDuration: 214,
+              suggestedOffsetMs: 85, preview: { ready: true, playing, position },
+              savedChanges: 0, saveError: '', redo: null, canUndo: false, takeSaved: true, takeMix: null,
+              takeKey: { root: 9, mode: 'minor', sure: true },
+            };
+          },
+        },
+        storage: {
+          local: { get: async () => ({}), set: async () => {} },
+          session: { get: async () => ({}), set: async () => {}, onChanged: { addListener() {} } },
+        },
+        tabs: { get: async () => ({ title: 'My Song (Karaoke Version) - YouTube', url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' }), create() {} },
+        scripting: { executeScript: async () => {} },
+      };
+
+      let live = null;
+      if (mode === 'live') {
+        const button = Object.assign(document.createElement('button'), { textContent: 'Start', id: 'startLive' });
+        document.body.append(button);
+        await new Promise((r) => button.addEventListener('click', r, { once: true }));
+        button.remove();
+        const { createEngine } = await import('/extension/engine.js');
+        const { createTakeStore } = await import('/extension/takes.js');
+        const { sing, sr } = await import('/tests/helpers/singer.js');
+        const stream = (samples) => {
+          const ctx = new AudioContext({ sampleRate: sr });
+          const buffer = new AudioBuffer({ numberOfChannels: 1, length: samples.length, sampleRate: sr });
+          buffer.copyToChannel(samples, 0);
+          const src = new AudioBufferSourceNode(ctx, { buffer, loop: true });
+          const dest = ctx.createMediaStreamDestination();
+          src.connect(dest);
+          src.start();
+          return dest.stream;
+        };
+        const music = new Float32Array(sr * 8);
+        [[45, 57, 60, 64], [41, 57, 60, 65], [48, 55, 60, 64], [43, 55, 59, 62]].forEach((chord, k) => {
+          for (const midi of chord) for (let h = 1; h < 4; h++) {
+            const w = (2 * Math.PI * h * 440 * 2 ** ((midi - 69) / 12)) / sr;
+            for (let i = 0; i < sr * 2; i++) music[k * sr * 2 + i] += (0.06 / h) * Math.sin(w * i) * Math.min(1, i / 500, (sr * 2 - i) / 500);
+          }
+        });
+        const phrase = [[60, -30, 1], [64, 25, 0.8], [62, -20, 0.7], [57, 30, 1.2]].map(([midi, cents, seconds]) => ({ midi, cents, seconds, vibrato: 25, gap: 0.35 }));
+        await new Promise((r) => (indexedDB.deleteDatabase('panel-check').onsuccess = r));
+        window.engine = createEngine({
+          store: createTakeStore('panel-check'),
+          getTabStream: async () => stream(music),
+          getMicStream: async () => stream(sing(phrase, { noise: 0.003, level: 0.08 })),
+        });
+        const { handlers } = window.engine;
+        await handlers.attach({ streamId: 'x', tabId: 1, title: 'My Song (Karaoke Version) - YouTube' });
+        live = async (msg) => {
+          if (msg.target !== 'offscreen') return { ok: true };
+          try {
+            return { ok: true, ...(await handlers[msg.type](msg)) };
+          } catch (err) {
+            return { ok: false, error: err.message };
+          }
+        };
+      }
+
+      const html = await (await fetch('/extension/sidepanel.html')).text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      doc.querySelectorAll('script').forEach((s) => s.remove());
+      Object.assign(document.body.dataset, doc.body.dataset);
+      document.body.append(...doc.body.childNodes);
+      await import('/extension/sidepanel.js');
+      await fonts.ready;
+      window.fontsLoaded = [...fonts].filter((f) => f.status === 'loaded').map((f) => f.family);
+    </script>
+  </body>
+</html>

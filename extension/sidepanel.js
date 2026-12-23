@@ -1,0 +1,981 @@
+// Side panel UI. All audio work happens in the engine (offscreen document); this page
+// sends it commands and polls its status.
+
+import { PRESETS, DEFAULT_PRESET, presetControls } from './effects.js';
+import { NOTE_NAMES } from './pitch.js';
+
+const $ = (id) => document.getElementById(id);
+const el = Object.fromEntries(
+  [
+    'tabs', 'tabRecord', 'tabTake', 'tabSaved', 'connectError', 'saveError', 'findSongs',
+    'tabTitle', 'songThumb', 'micPermission', 'grantMic', 'micRow', 'micSelect', 'voiceLevel',
+    'timer', 'liveWave', 'countdown', 'restartVideo', 'monitor',
+    'presets', 'reverb', 'reverbOut', 'echo', 'echoOut', 'warmth', 'warmthOut', 'brightness', 'brightnessOut', 'doubling', 'doublingOut',
+    'pitchAmount', 'pitchAmountOut', 'pitchKey', 'keyNote', 'harmony', 'harmonyRow', 'harmonyVolume', 'harmonyVolumeOut',
+    'redoBtn', 'undoBtn', 'part', 'partFill', 'partFrom', 'partTo', 'partLabel', 'redoGo', 'redoClose', 'redoCue', 'redoError', 'redoCancel',
+    'balanceBtn', 'balanceNote', 'noiseMode', 'noiseHint', 'savedList', 'savedNote', 'format',
+    'takeTitle', 'takeLength', 'takeWave', 'playBtn', 'playIcon', 'pauseIcon', 'seek', 'position', 'buildingNote',
+    'musicVolume', 'musicVolumeOut', 'voiceVolume', 'voiceVolumeOut',
+    'offset', 'offsetOut', 'measureBtn', 'measureNote',
+    'noiseReduction', 'noiseReductionOut', 'gate',
+    'recordError', 'recordBtn', 'recordLabel', 'replaceNote', 'downloadMix', 'downloadVoice',
+  ].map((id) => [id, $(id)])
+);
+
+let preset = DEFAULT_PRESET;
+let status = { attached: false };
+let micGranted = false;
+let busy = false; // record/stop or mic opening in progress
+let micFailed = false;
+let shownTakeId = null;
+let recordedHere = false; // a recording was seen since this panel opened
+let tabTitle = '';
+let lastTabId = null;
+let view = 'record'; // 'take' or 'saved'
+let harmony = 'off';
+let noiseMode = 'standard';
+let counting = null; // { cancelled } during the 3-2-1
+let savedOffsetMs = null; // the voice timing you chose or measured; used for new takes
+
+// ---- Messaging ----
+
+async function engine(type, extra = {}) {
+  try {
+    const res = await chrome.runtime.sendMessage({ target: 'offscreen', type, ...extra });
+    return res || { ok: false, error: 'Not connected.' };
+  } catch {
+    return { ok: false, error: 'Not connected.' }; // engine not started yet
+  }
+}
+
+// ---- Formatting ----
+
+function formatTime(seconds) {
+  const m = Math.floor(seconds / 60);
+  const sec = Math.floor(seconds % 60);
+  return `${m}:${String(sec).padStart(2, '0')}`;
+}
+
+const songName = (title) => (title || '').replace(/^\(\d+\)\s*/, '').replace(/ - YouTube$/, '').trim();
+
+function fileName(title, kind, format) {
+  const base = songName(title).replace(/[\\/:*?"<>|]+/g, '').slice(0, 80).trim() || 'karaoke';
+  return `${base} - ${kind === 'voice' ? 'voice' : 'karaoke'}.${format}`;
+}
+
+function showMessage(node, message) {
+  node.textContent = message || '';
+  node.hidden = !message;
+}
+
+const clamp = (v, input) => Math.min(Number(input.max), Math.max(Number(input.min), v));
+
+// The part of a slider left of its handle is filled; CSS reads --p.
+function paintSliders() {
+  for (const input of document.querySelectorAll('.slider input')) {
+    const share = (value) => (value - input.min) / (input.max - input.min);
+    // Line the fill up with the middle of the 18px handle.
+    const at = (p) => `calc(9px + (100% - 18px) * ${p})`;
+    const p = share(input.value);
+    const zero = input.dataset.zero === undefined ? null : share(Number(input.dataset.zero));
+    input.style.setProperty('--z', zero === null ? '0%' : at(Math.min(p, zero)));
+    input.style.setProperty('--p', at(zero === null ? p : Math.max(p, zero)));
+  }
+}
+
+// ---- Views ----
+
+function setView(next) {
+  view = next;
+  document.body.dataset.view = next;
+  el.tabRecord.setAttribute('aria-pressed', String(next === 'record'));
+  el.tabTake.setAttribute('aria-pressed', String(next === 'take'));
+  el.tabSaved.setAttribute('aria-pressed', String(next === 'saved'));
+  if (next === 'saved') listSaved();
+  scrollTo(0, 0);
+}
+
+el.tabRecord.addEventListener('click', () => setView('record'));
+el.tabTake.addEventListener('click', () => setView('take'));
+el.tabSaved.addEventListener('click', () => setView('saved'));
+el.findSongs.addEventListener('click', () =>
+  chrome.tabs.create({ url: 'https://www.youtube.com/results?search_query=karaoke' })
+);
+
+// ---- Settings ----
+
+async function loadSettings() {
+  const saved = await chrome.storage.local.get([
+    'restartVideo', 'countdown', 'monitor', 'micDeviceId', 'voiceOffsetMs', 'format', 'sound', 'preset',
+  ]);
+  if (typeof saved.restartVideo === 'boolean') el.restartVideo.checked = saved.restartVideo;
+  if (typeof saved.monitor === 'boolean') el.monitor.checked = saved.monitor;
+  if (typeof saved.countdown === 'boolean') el.countdown.checked = saved.countdown;
+  if (saved.format) el.format.value = saved.format;
+  applySettings(saved.sound || { preset: saved.preset });
+  if (typeof saved.voiceOffsetMs === 'number') savedOffsetMs = saved.voiceOffsetMs;
+  return saved;
+}
+
+function saveSettings() {
+  // Volumes and timing belong to a take; the rest is how you like to sound.
+  const { musicVolume, voiceVolume, voiceOffsetMs, pitchKey, ...sound } = mixSettings();
+  chrome.storage.local.set({ sound });
+}
+
+function saveOffset(ms) {
+  savedOffsetMs = ms;
+  chrome.storage.local.set({ voiceOffsetMs: ms });
+}
+
+// ---- Voice effect ----
+
+// Each effect is drawn as what it does to a note: how long it rings, or repeats.
+const EFFECT_SHAPES = {
+  natural: [1],
+  studio: [1, 0.4, 0.2],
+  room: [1, 0.62, 0.4, 0.25, 0.14],
+  hall: [1, 0.84, 0.7, 0.57, 0.45, 0.34, 0.24, 0.15],
+  echo: [1, 0, 0, 0.6, 0, 0, 0.34, 0, 0, 0.16],
+};
+
+function effectShape(id) {
+  const levels = EFFECT_SHAPES[id];
+  const left = 20 - (levels.length * 4 - 1.5) / 2;
+  const bars = levels.map((v, i) =>
+    v ? `<rect x="${left + i * 4}" y="${13 - v * 12}" width="2.5" height="${v * 24}" rx="1.25"/>` : ''
+  );
+  return `<svg viewBox="0 0 40 26" aria-hidden="true">${bars.join('')}</svg>`;
+}
+
+function buildPresets() {
+  for (const [id, p] of Object.entries(PRESETS)) {
+    const b = document.createElement('button');
+    b.className = 'preset';
+    b.type = 'button';
+    b.dataset.id = id;
+    b.innerHTML = effectShape(id);
+    b.append(p.label);
+    b.addEventListener('click', () => {
+      preset = id;
+      // A preset brings its own reverb and echo; your tone settings stay.
+      const { reverb, echo } = presetControls(id);
+      el.reverb.value = reverb * 100;
+      el.echo.value = echo * 100;
+      onEffectChange();
+    });
+    el.presets.append(b);
+  }
+}
+
+const CONTROLS = ['reverb', 'echo', 'warmth', 'brightness', 'doubling'];
+
+const controlValues = () => Object.fromEntries(CONTROLS.map((name) => [name, el[name].value / 100]));
+
+const sendEffect = () => engine('setEffect', { preset, controls: controlValues() });
+
+function onEffectChange() {
+  saveSettings();
+  renderSliderValues();
+  sendEffect();
+  updatePreview();
+}
+
+for (const name of CONTROLS) el[name].addEventListener('input', onEffectChange);
+
+el.countdown.addEventListener('change', () => chrome.storage.local.set({ countdown: el.countdown.checked }));
+el.format.addEventListener('change', () => chrome.storage.local.set({ format: el.format.value }));
+el.restartVideo.addEventListener('change', () => chrome.storage.local.set({ restartVideo: el.restartVideo.checked }));
+
+el.monitor.addEventListener('change', () => {
+  chrome.storage.local.set({ monitor: el.monitor.checked });
+  engine('setMonitor', { on: el.monitor.checked });
+});
+
+// ---- Microphone ----
+
+async function checkMicPermission() {
+  try {
+    const perm = await navigator.permissions.query({ name: 'microphone' });
+    micGranted = perm.state === 'granted';
+    perm.onchange = () => {
+      micGranted = perm.state === 'granted';
+      micFailed = false;
+      renderMicPermission();
+      if (micGranted) listMics();
+    };
+  } catch {
+    micGranted = false;
+  }
+  renderMicPermission();
+}
+
+function renderMicPermission() {
+  el.micPermission.hidden = micGranted;
+  el.micRow.hidden = !micGranted;
+}
+
+el.grantMic.addEventListener('click', () => chrome.tabs.create({ url: 'permission.html' }));
+
+async function listMics(preferredId) {
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const mics = devices.filter((d) => d.kind === 'audioinput' && d.deviceId !== 'communications');
+  const current = preferredId ?? el.micSelect.value;
+  el.micSelect.replaceChildren(
+    ...mics.map((d, i) => {
+      const opt = document.createElement('option');
+      opt.value = d.deviceId === 'default' ? '' : d.deviceId;
+      opt.textContent = d.label || `Microphone ${i + 1}`;
+      return opt;
+    })
+  );
+  if ([...el.micSelect.options].some((o) => o.value === current)) el.micSelect.value = current;
+}
+
+navigator.mediaDevices.addEventListener('devicechange', () => micGranted && listMics());
+
+el.micSelect.addEventListener('change', async () => {
+  chrome.storage.local.set({ micDeviceId: el.micSelect.value });
+  if (status.attached && !status.recording) {
+    const res = await engine('openMic', { deviceId: el.micSelect.value || undefined });
+    micFailed = !res.ok;
+    showMessage(el.recordError, res.ok ? '' : `Microphone: ${res.error}`);
+  }
+});
+
+// ---- Video on the song tab ----
+
+async function controlVideo(action) {
+  if (!status.tabId) return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: status.tabId },
+      args: [action],
+      func: (action) => {
+        // The main player, not a thumbnail preview or an ad overlay.
+        const video =
+          document.querySelector('#movie_player video.html5-main-video') ||
+          document.querySelector('video.html5-main-video') ||
+          document.querySelector('video');
+        if (!video) return;
+        if (action === 'restart') {
+          video.currentTime = 0;
+          video.play();
+        } else if (action === 'cue') {
+          video.pause();
+          video.currentTime = 0;
+        } else if (action === 'play') {
+          video.play();
+        } else if (action === 'pause') {
+          video.pause();
+        }
+      },
+    });
+  } catch {
+    // Not a YouTube page, or the page isn't ready. Recording still works.
+  }
+}
+
+// ---- Record / stop ----
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// 3, 2, 1 with ticks you can hear while looking at the video. False if cancelled.
+async function countDown() {
+  const mine = (counting = { cancelled: false });
+  document.body.dataset.state = 'counting';
+  el.recordLabel.textContent = 'Cancel';
+  el.recordBtn.disabled = false;
+  el.tabs.hidden = true;
+  try {
+    for (let n = 3; n > 0 && !mine.cancelled; n--) {
+      el.timer.textContent = n;
+      engine('tick', { last: n === 1 });
+      for (let t = 0; t < 10 && !mine.cancelled; t++) await wait(100);
+    }
+  } finally {
+    counting = null;
+  }
+  return !mine.cancelled;
+}
+
+el.recordBtn.addEventListener('click', async () => {
+  if (counting) {
+    counting.cancelled = true;
+    return;
+  }
+  if (busy) return;
+  busy = true;
+  el.recordBtn.disabled = true;
+  showMessage(el.recordError, '');
+  try {
+    if (status.recording) {
+      const res = await engine('stop');
+      await controlVideo('pause');
+      if (!res.ok) throw new Error(res.error);
+    } else {
+      await engine('previewPause');
+      const counted = el.countdown.checked;
+      if (counted) {
+        await controlVideo(el.restartVideo.checked ? 'cue' : 'pause');
+        if (!(await countDown())) return;
+      }
+      const res = await engine('start', { deviceId: el.micSelect.value || undefined });
+      if (!res.ok) throw new Error(res.error);
+      if (el.restartVideo.checked) await controlVideo('restart');
+      else if (counted) await controlVideo('play');
+    }
+  } catch (err) {
+    showMessage(el.recordError, err.message);
+  } finally {
+    busy = false;
+    await refresh();
+  }
+});
+
+// ---- Take: settings ----
+
+function mixSettings() {
+  return {
+    musicVolume: el.musicVolume.value / 100,
+    voiceVolume: el.voiceVolume.value / 100,
+    voiceOffsetMs: Number(el.offset.value),
+    preset,
+    controls: controlValues(),
+    noiseMode,
+    noiseReduction: el.noiseReduction.value / 100,
+    gate: el.gate.checked,
+    pitchAmount: el.pitchAmount.value / 100,
+    pitchKey: el.pitchKey.value || 'auto',
+    harmony,
+    harmonyVolume: el.harmonyVolume.value / 100,
+  };
+}
+
+// Put saved settings (yours, or a saved take's) back on the controls.
+function applySettings(mix = {}) {
+  if (mix.preset in PRESETS) preset = mix.preset;
+  const controls = { ...presetControls(preset), ...mix.controls };
+  for (const name of CONTROLS) el[name].value = Math.round(controls[name] * 100);
+  for (const name of ['musicVolume', 'voiceVolume', 'noiseReduction', 'pitchAmount', 'harmonyVolume']) {
+    if (typeof mix[name] === 'number') el[name].value = Math.round(mix[name] * 100);
+  }
+  if (typeof mix.voiceOffsetMs === 'number') el.offset.value = mix.voiceOffsetMs;
+  if (typeof mix.gate === 'boolean') el.gate.checked = mix.gate;
+  if (mix.noiseMode) noiseMode = mix.noiseMode;
+  if (mix.harmony) harmony = mix.harmony;
+  if (mix.pitchKey) el.pitchKey.value = mix.pitchKey;
+}
+
+const NOISE_HINTS = {
+  standard: 'For steady sounds like a fan, hiss or hum.',
+  ai: 'Also removes typing, traffic or a TV. It was made for speech, so check that long notes still sound right.',
+};
+
+const signed = (value) => (Number(value) > 0 ? `+${value}` : String(value));
+
+function renderSliderValues() {
+  for (const b of el.presets.children) b.setAttribute('aria-pressed', String(b.dataset.id === preset));
+  el.musicVolumeOut.textContent = `${el.musicVolume.value}%`;
+  el.voiceVolumeOut.textContent = `${el.voiceVolume.value}%`;
+  el.offsetOut.textContent = `${el.offset.value} ms`;
+  for (const name of ['reverb', 'echo', 'doubling', 'noiseReduction', 'pitchAmount', 'harmonyVolume']) {
+    el[`${name}Out`].textContent = el[name].value === '0' ? 'Off' : `${el[name].value}%`;
+  }
+  for (const name of ['warmth', 'brightness']) el[`${name}Out`].textContent = signed(el[name].value);
+  for (const b of el.harmony.children) b.setAttribute('aria-pressed', String(b.dataset.value === harmony));
+  for (const b of el.noiseMode.children) b.setAttribute('aria-pressed', String(b.dataset.value === noiseMode));
+  el.harmonyRow.hidden = harmony === 'off';
+  el.noiseHint.textContent = NOISE_HINTS[noiseMode];
+  paintSliders();
+}
+
+// The preview plays live in the engine: volume, timing and effect changes are heard
+// at once. Only clean-up changes need the voice to be processed again.
+async function updatePreview({ note = '' } = {}) {
+  if (!status.hasTake || status.recording) return;
+  if (note) showMessage(el.buildingNote, note);
+  const res = await engine('previewUpdate', { settings: mixSettings() });
+  if (note) showMessage(el.buildingNote, '');
+  if (!res.ok) showMessage(el.recordError, res.error);
+  refresh();
+  return res;
+}
+
+for (const input of [el.musicVolume, el.voiceVolume, el.offset, el.harmonyVolume]) {
+  input.addEventListener('input', () => {
+    renderSliderValues();
+    updatePreview();
+  });
+}
+
+el.offset.addEventListener('change', () => saveOffset(Number(el.offset.value)));
+
+el.noiseReduction.addEventListener('input', renderSliderValues);
+el.noiseReduction.addEventListener('change', () => {
+  saveSettings();
+  updatePreview({ note: 'Cleaning up your voice…' });
+});
+
+el.gate.addEventListener('change', () => {
+  saveSettings();
+  updatePreview({ note: 'Cleaning up your voice…' });
+});
+
+// ---- Pitch and harmony ----
+
+function buildKeys() {
+  const option = (value, text) => new Option(text, value);
+  const keys = (mode) => NOTE_NAMES.map((name, root) => option(`${root}-${mode}`, `${name} ${mode}`));
+  el.pitchKey.replaceChildren(option('auto', 'Automatic'), option('any', 'Any note'), ...keys('major'), ...keys('minor'));
+}
+
+function renderKey() {
+  const key = status.takeKey;
+  el.pitchKey.options[0].text = key ? `Automatic (${NOTE_NAMES[key.root]} ${key.mode})` : 'Automatic';
+  if (key && !key.sure) el.pitchKey.options[0].text = 'Automatic (any note)';
+  el.keyNote.hidden = !(key && !key.sure && el.pitchKey.value === 'auto' && el.pitchAmount.value !== '0');
+}
+
+function onVoiceChange(note) {
+  saveSettings();
+  renderSliderValues();
+  updatePreview({ note });
+}
+
+el.pitchAmount.addEventListener('input', renderSliderValues);
+el.pitchAmount.addEventListener('change', () => onVoiceChange('Tuning your voice…'));
+el.pitchKey.addEventListener('change', () => onVoiceChange('Tuning your voice…'));
+el.harmonyVolume.addEventListener('change', saveSettings);
+el.harmony.addEventListener('click', ({ target }) => {
+  if (!target.dataset.value) return;
+  harmony = target.dataset.value;
+  onVoiceChange('Adding the harmony…');
+});
+el.noiseMode.addEventListener('click', ({ target }) => {
+  if (!target.dataset.value) return;
+  noiseMode = target.dataset.value;
+  onVoiceChange('Cleaning up your voice…');
+});
+
+// ---- Balance ----
+
+async function autoBalance() {
+  const takeId = status.takeId;
+  const res = await engine('autoBalance', { settings: mixSettings() });
+  if (!res.ok || takeId !== status.takeId) return res;
+  el.voiceVolume.value = Math.round(res.voiceVolume * 100);
+  el.musicVolume.value = Math.round(res.musicVolume * 100);
+  renderSliderValues();
+  await updatePreview();
+  return res;
+}
+
+el.balanceBtn.addEventListener('click', async () => {
+  el.balanceBtn.disabled = true;
+  const res = await autoBalance();
+  showMessage(el.balanceNote, res.ok ? 'Your voice now sits just above the music.' : res.error);
+  el.balanceBtn.disabled = false;
+});
+
+// ---- Redo a part ----
+
+let redoRunning = false; // started from this panel, which then handles the result
+
+const setRedo = (mode) => (document.body.dataset.redo = mode);
+
+function setPart(from, to) {
+  const length = status.takeDuration;
+  const a = Math.max(0, Math.min(from, to, length - 1));
+  const b = Math.min(length, Math.max(from, to, a + 1));
+  el.partFrom.value = a;
+  el.partTo.value = b;
+  el.partFill.style.left = `${(a / length) * 100}%`;
+  el.partFill.style.right = `${(1 - b / length) * 100}%`;
+  el.partLabel.textContent = `${formatTime(a)} to ${formatTime(b)} (${Math.round(b - a)} s)`;
+}
+
+el.redoBtn.addEventListener('click', async () => {
+  const at = status.preview?.position || 0;
+  await engine('previewPause');
+  showMessage(el.redoError, '');
+  el.partFrom.max = el.partTo.max = status.takeDuration;
+  setRedo('choose');
+  const from = Math.max(0, Math.min(at, status.takeDuration - 8));
+  setPart(from, from + 8);
+});
+
+el.redoClose.addEventListener('click', () => setRedo('off'));
+el.partFrom.addEventListener('input', () => setPart(Math.min(el.partFrom.value, el.partTo.value - 1), Number(el.partTo.value)));
+el.partTo.addEventListener('input', () => setPart(Number(el.partFrom.value), Math.max(el.partTo.value, Number(el.partFrom.value) + 1)));
+
+el.part.addEventListener('pointerdown', (e) => {
+  if (e.target !== el.part || document.body.dataset.redo !== 'choose') return;
+  const box = el.part.getBoundingClientRect();
+  const time = (event) => Math.max(0, Math.min(1, (event.clientX - box.left) / box.width)) * status.takeDuration;
+  const start = time(e);
+  el.part.setPointerCapture(e.pointerId);
+  const move = (event) => setPart(start, time(event));
+  const up = () => el.part.removeEventListener('pointermove', move);
+  el.part.addEventListener('pointermove', move);
+  el.part.addEventListener('pointerup', up, { once: true });
+  el.part.addEventListener('pointercancel', up, { once: true });
+  move(e);
+});
+
+el.redoGo.addEventListener('click', async () => {
+  const from = Number(el.partFrom.value);
+  const to = Number(el.partTo.value);
+  if (!micGranted) {
+    chrome.tabs.create({ url: 'permission.html' });
+    return;
+  }
+  showMessage(el.redoError, '');
+  await controlVideo('pause'); // the take plays its own music
+  el.redoCue.textContent = 'Get ready…';
+  setRedo('active');
+  redoRunning = true;
+  const res = await engine('redoPart', { from, to, deviceId: el.micSelect.value || undefined });
+  redoRunning = false;
+  setRedo(res.done ? 'off' : 'choose');
+  if (!res.ok) showMessage(el.redoError, res.error);
+  if (!res.done) return refresh();
+  await loadWave();
+  await updatePreview({ note: 'Adding the new part…' });
+  // Play it back from just before, so you can judge the join.
+  await engine('previewSeek', { position: Math.max(0, from - 2) });
+  await engine('previewPlay');
+  refresh();
+});
+
+el.redoCancel.addEventListener('click', () => engine('redoCancel'));
+
+el.undoBtn.addEventListener('click', async () => {
+  const res = await engine('redoUndo');
+  if (!res.ok) return showMessage(el.redoError, res.error);
+  await loadWave();
+  updatePreview({ note: 'Putting the old part back…' });
+});
+
+function renderRedo() {
+  const { redo } = status;
+  el.undoBtn.hidden = !status.canUndo;
+  if (!redo) {
+    // It finished while this panel was closed and opened again.
+    if (document.body.dataset.redo === 'active' && !redoRunning) {
+      setRedo('off');
+      loadWave();
+      updatePreview();
+    }
+    return;
+  }
+  setRedo('active'); // also when the panel was closed and opened again meanwhile
+  el.partFrom.max = el.partTo.max = status.takeDuration;
+  setPart(redo.from, redo.to);
+  el.redoCue.classList.toggle('singing', redo.singing);
+  el.redoCue.textContent = redo.singing ? 'Sing now' : `Sing in ${Math.max(1, Math.ceil(redo.from - redo.position))}`;
+  drawTake(redo.position);
+}
+
+// ---- Saved takes ----
+
+let savedSeen = -1;
+let savedCount = 0;
+
+async function listSaved() {
+  const res = await engine('listTakes');
+  if (!res.ok) return;
+  savedCount = res.takes.length;
+  el.tabSaved.textContent = savedCount ? `Saved (${savedCount})` : 'Saved';
+  el.savedList.replaceChildren(...res.takes.map(savedRow));
+  const megabytes = Math.round(res.takes.reduce((n, t) => n + t.bytes, 0) / 1e6);
+  el.savedNote.textContent = savedCount
+    ? `Kept in Chrome on this computer, using ${megabytes} MB. Removing the extension deletes them.`
+    : 'Every take you record is kept here.';
+}
+
+function savedRow(take) {
+  const row = document.createElement('li');
+  row.classList.toggle('open', take.id === status.takeId);
+  const name = songName(take.title) || 'Untitled song';
+
+  const open = document.createElement('button');
+  open.className = 'saved-open';
+  const title = document.createElement('strong');
+  title.textContent = name;
+  const details = document.createElement('span');
+  const date = document.createElement('span');
+  date.textContent = new Date(take.date).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+  const length = document.createElement('span');
+  length.textContent = formatTime(take.duration);
+  details.append(date, length);
+  open.append(title, details);
+  open.addEventListener('click', async () => {
+    if (take.id !== status.takeId) {
+      open.disabled = true;
+      const res = await engine('openTake', { id: take.id });
+      open.disabled = false;
+      if (!res.ok) return showMessage(el.saveError, res.error);
+      await refresh();
+    }
+    setView('take');
+  });
+
+  // The first click asks, the second deletes.
+  const remove = document.createElement('button');
+  remove.className = 'delete';
+  remove.innerHTML = '<svg class="icon"><use href="#i-trash" /></svg>';
+  remove.setAttribute('aria-label', `Delete ${name}`);
+  const reset = () => {
+    remove.classList.remove('sure');
+    remove.innerHTML = '<svg class="icon"><use href="#i-trash" /></svg>';
+  };
+  remove.addEventListener('click', async () => {
+    if (!remove.classList.contains('sure')) {
+      remove.classList.add('sure');
+      remove.textContent = 'Delete?';
+      return;
+    }
+    const res = await engine('deleteTake', { id: take.id });
+    if (!res.ok) showMessage(el.saveError, res.error);
+    refresh();
+  });
+  remove.addEventListener('blur', reset);
+
+  row.append(open, remove);
+  return row;
+}
+
+// ---- Delay measurement ----
+
+el.measureBtn.addEventListener('click', async () => {
+  el.measureBtn.disabled = true;
+  showMessage(el.measureNote, 'Playing 6 clicks. Keep the mic close to the sound…');
+  await engine('previewPause');
+  await controlVideo('pause');
+  const res = await engine('measureLatency');
+  if (res.ok) {
+    el.offset.value = clamp(res.latencyMs, el.offset);
+    saveOffset(Number(el.offset.value));
+    renderSliderValues();
+    updatePreview();
+    showMessage(el.measureNote, `Measured ${res.latencyMs} ms. Your voice now lines up, and new takes will too.`);
+  } else {
+    showMessage(el.measureNote, res.error);
+  }
+  el.measureBtn.disabled = false;
+});
+
+// ---- Take: transport ----
+
+let seeking = false;
+
+el.playBtn.addEventListener('click', async () => {
+  if (status.preview?.playing) {
+    await engine('previewPause');
+  } else {
+    await controlVideo('pause'); // don't play the song tab over the preview
+    const res = await engine('previewPlay');
+    if (!res.ok) showMessage(el.recordError, res.error);
+  }
+  refresh();
+});
+
+el.seek.addEventListener('input', () => {
+  seeking = true;
+  drawTake(Number(el.seek.value));
+});
+
+el.seek.addEventListener('change', async () => {
+  await engine('previewSeek', { position: Number(el.seek.value) });
+  seeking = false;
+  refresh();
+});
+
+function renderTransport() {
+  const p = status.preview || {};
+  el.playBtn.disabled = !p.ready;
+  el.playIcon.toggleAttribute('hidden', !!p.playing);
+  el.pauseIcon.toggleAttribute('hidden', !p.playing);
+  el.playBtn.setAttribute('aria-label', p.playing ? 'Pause' : 'Play');
+  if (p.playing) animatePlayback();
+  else if (!seeking) drawTake(p.position || 0);
+}
+
+// Status arrives a few times a second; move smoothly in between.
+let animating = false;
+
+function animatePlayback() {
+  if (animating) return;
+  animating = true;
+  const frame = () => {
+    if (!status.preview?.playing) {
+      animating = false;
+      return;
+    }
+    if (!seeking) {
+      const since = (performance.now() - statusAt) / 1000;
+      drawTake(Math.min(status.takeDuration, status.preview.position + since));
+    }
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+
+// ---- Waveforms ----
+
+let takeWave = null; // { music: [], voice: [] }, 0 to 1
+let liveHistory = []; // recent [music, voice] levels while recording
+let colors = null;
+
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => (colors = null));
+
+function drawBars(canvas, bars, playedTo) {
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (!width) return;
+  const dpr = devicePixelRatio || 1;
+  if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+  }
+  if (!colors) {
+    const css = getComputedStyle(document.documentElement);
+    colors = { music: css.getPropertyValue('--music'), voice: css.getPropertyValue('--sung') };
+  }
+  const g = canvas.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, width, height);
+
+  const step = width / bars.length;
+  const w = Math.max(1.5, step * 0.62);
+  bars.forEach(([music, voice], i) => {
+    // Fade in the bar being played, so the playhead glides instead of jumping.
+    g.globalAlpha = 0.38 + 0.62 * Math.min(1, Math.max(0, playedTo * bars.length - i));
+    for (const [level, color] of [[music, colors.music], [voice, colors.voice]]) {
+      const h = Math.max(w, Math.min(1, level) * height);
+      if (color === colors.voice && level < 0.03) continue;
+      g.fillStyle = color;
+      g.beginPath();
+      g.roundRect(i * step + (step - w) / 2, (height - h) / 2, w, h, w / 2);
+      g.fill();
+    }
+  });
+}
+
+function drawTake(position) {
+  const played = status.takeDuration ? position / status.takeDuration : 0;
+  el.position.textContent = formatTime(position);
+  el.seek.max = status.takeDuration || 1;
+  if (!seeking) el.seek.value = position;
+  el.takeTitle.style.setProperty('--p', `${played * 100}%`);
+  if (takeWave) drawBars(el.takeWave, takeWave.music.map((m, i) => [m, takeWave.voice[i] * 0.8]), played);
+}
+
+const LIVE_BARS = 64;
+
+function drawLive() {
+  liveHistory.push([status.musicLevel, status.voiceLevel]);
+  liveHistory = liveHistory.slice(-LIVE_BARS);
+  const empty = Array.from({ length: LIVE_BARS - liveHistory.length }, () => [0, 0]);
+  drawBars(el.liveWave, [...empty, ...liveHistory], 1);
+}
+
+addEventListener('resize', () => status.hasTake && drawTake(status.preview?.position || 0));
+
+// ---- Download ----
+
+async function download(kind) {
+  const button = kind === 'voice' ? el.downloadVoice : el.downloadMix;
+  const text = button.querySelector('span');
+  const label = text.textContent;
+  button.disabled = true;
+  text.textContent = 'Preparing…';
+  try {
+    const res = await engine('export', { kind, format: el.format.value, ...mixSettings() });
+    if (!res.ok) throw new Error(res.error);
+    const a = document.createElement('a');
+    a.href = res.url;
+    a.download = fileName(res.title, kind, el.format.value);
+    a.click();
+  } catch (err) {
+    showMessage(el.recordError, err.message);
+  } finally {
+    button.disabled = false;
+    text.textContent = label;
+  }
+}
+
+el.downloadMix.addEventListener('click', () => download('mix'));
+el.downloadVoice.addEventListener('click', () => download('voice'));
+
+function showNewTake() {
+  const justOpened = shownTakeId === null && !recordedHere;
+  shownTakeId = status.takeId;
+  takeWave = null;
+  el.takeTitle.textContent = songName(status.takeTitle) || 'Untitled song';
+  el.takeLength.textContent = formatTime(status.takeDuration);
+  const fresh = !status.takeMix;
+  if (fresh) {
+    el.voiceVolume.value = el.musicVolume.value = 100;
+    el.pitchKey.value = 'auto';
+    // Use the timing you chose or measured before; otherwise what the system reports.
+    el.offset.value = clamp(savedOffsetMs ?? status.suggestedOffsetMs, el.offset);
+  } else {
+    applySettings(status.takeMix);
+  }
+  renderSliderValues();
+  setRedo('off');
+  showMessage(el.balanceNote, '');
+  showMessage(el.redoError, '');
+  // Opening the panel on another song: start with that song, not the old take.
+  const otherSong = status.attached && songName(status.takeTitle) !== songName(tabTitle);
+  setView(justOpened && otherSong ? 'record' : 'take');
+  loadWave();
+  prepareTake(fresh);
+}
+
+async function prepareTake(fresh) {
+  await updatePreview({ note: 'Preparing your take…' });
+  if (fresh) await autoBalance(); // no singing found: the volumes stay at 100%
+}
+
+async function loadWave() {
+  const wave = await engine('waveform', { bars: 72 });
+  if (!wave.ok || wave.takeId !== shownTakeId) return;
+  takeWave = wave;
+  drawTake(status.preview?.position || 0);
+}
+
+// ---- Status loop ----
+
+let refreshing = false;
+let statusAt = 0;
+
+async function refresh() {
+  if (refreshing) return; // the engine may be busy cleaning up a long take
+  refreshing = true;
+  try {
+    await refreshNow();
+  } finally {
+    refreshing = false;
+  }
+}
+
+async function refreshNow() {
+  const res = await engine('status');
+  status = res.ok ? res : { attached: false };
+
+  statusAt = performance.now();
+
+  if (status.attached) {
+    let videoId = '';
+    try {
+      const tab = await chrome.tabs.get(status.tabId);
+      tabTitle = tab.title || status.title;
+      videoId = youtubeId(tab.url);
+    } catch {
+      tabTitle = status.title;
+    }
+    // YouTube changes songs without a new tab: keep the engine's song name current.
+    if (tabTitle && tabTitle !== status.title && !status.recording) engine('setTitle', { title: tabTitle });
+    showThumb(videoId);
+    // Connecting to another tab means a new song: go back to recording.
+    if (lastTabId !== null && lastTabId !== status.tabId) setView('record');
+    lastTabId = status.tabId;
+  }
+
+  if (!counting) {
+    document.body.dataset.state = status.recording ? 'recording' : status.attached ? 'ready' : 'offline';
+  }
+  if (status.savedChanges !== undefined && status.savedChanges !== savedSeen) {
+    savedSeen = status.savedChanges;
+    await listSaved();
+  }
+  showMessage(el.saveError, status.saveError);
+  el.tabTitle.textContent = songName(tabTitle);
+  el.tabs.hidden = !(status.hasTake || savedCount) || !!status.recording || !!counting || !!status.redo;
+  el.tabTake.disabled = !status.hasTake;
+  el.replaceNote.hidden = !status.takeSaved || !!status.recording;
+  if (view === 'take' && (!status.hasTake || status.recording)) setView('record');
+  if (!status.hasTake) shownTakeId = null;
+
+  // Open the mic as soon as we can, so the level meter shows it's working.
+  if (status.attached && micGranted && !status.micOpen && !busy && !micFailed) {
+    busy = true;
+    const mic = await engine('openMic', { deviceId: el.micSelect.value || undefined });
+    if (mic.ok) {
+      await engine('setMonitor', { on: el.monitor.checked });
+      await sendEffect();
+    } else {
+      micFailed = true; // don't retry until the user picks a mic again
+      showMessage(el.recordError, `Microphone: ${mic.error}`);
+    }
+    busy = false;
+  }
+
+  el.voiceLevel.style.transform = `scaleX(${Math.min(1, status.voiceLevel || 0)})`;
+  if (!counting) {
+    el.recordBtn.disabled = busy || !status.attached || !micGranted || !!status.measuring;
+    el.recordLabel.textContent = status.recording ? 'Stop' : 'Record';
+  }
+  el.micSelect.disabled = !!status.recording;
+  if (status.recording) {
+    recordedHere = true;
+    el.timer.textContent = formatTime(status.elapsed);
+    drawLive();
+  } else {
+    liveHistory = [];
+  }
+
+  if (status.hasTake && !status.recording && status.takeId !== shownTakeId) showNewTake();
+  if (status.hasTake) {
+    if (!status.redo) renderTransport();
+    renderKey();
+    renderRedo();
+  }
+}
+
+function youtubeId(url) {
+  try {
+    const u = new URL(url);
+    const id = u.searchParams.get('v') || u.pathname.match(/^\/shorts\/([^/]+)/)?.[1] || '';
+    return u.hostname.endsWith('youtube.com') && /^[\w-]{11}$/.test(id) ? id : '';
+  } catch {
+    return '';
+  }
+}
+
+let shownThumb = '';
+
+function showThumb(videoId) {
+  if (videoId === shownThumb) return;
+  shownThumb = videoId;
+  el.songThumb.hidden = true;
+  if (videoId) el.songThumb.src = `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`;
+}
+
+el.songThumb.addEventListener('load', () => (el.songThumb.hidden = !shownThumb));
+
+chrome.storage.session.onChanged.addListener((changes) => {
+  if ('connectError' in changes) showMessage(el.connectError, changes.connectError.newValue);
+});
+
+async function init() {
+  buildPresets();
+  buildKeys();
+  setRedo('off');
+  const saved = await loadSettings();
+  renderSliderValues();
+  await checkMicPermission();
+  if (micGranted) await listMics(saved.micDeviceId ?? '');
+  await chrome.runtime.sendMessage({ target: 'background', type: 'startEngine' }).catch(() => {});
+  const { connectError } = await chrome.storage.session.get('connectError');
+  showMessage(el.connectError, connectError);
+  await refresh();
+  setInterval(() => {
+    if (!busy) refresh();
+  }, 150);
+}
+
+init();
