@@ -30,10 +30,11 @@ export function createTakeStore(name = 'karaoke-takes') {
 
   function open() {
     if (!opening) {
-      const request = indexedDB.open(name, 1);
+      const request = indexedDB.open(name, 2);
       request.onupgradeneeded = () => {
-        request.result.createObjectStore('info', { keyPath: 'id' });
-        request.result.createObjectStore('audio', { keyPath: 'id' });
+        for (const store of ['info', 'audio', 'video']) {
+          if (!request.result.objectStoreNames.contains(store)) request.result.createObjectStore(store, { keyPath: 'id' });
+        }
       };
       opening = done(request);
       opening.catch(() => (opening = null));
@@ -69,6 +70,19 @@ export function createTakeStore(name = 'karaoke-takes') {
       });
     },
 
+    // video: { blob, lead }, see video.js
+    async saveVideo(id, video) {
+      await write(['info', 'video'], (tx) => {
+        const store = tx.objectStore('info');
+        const get = store.get(id);
+        get.onsuccess = () => {
+          if (!get.result) return;
+          store.put({ ...get.result, hasVideo: true, bytes: get.result.bytes + video.blob.size });
+          tx.objectStore('video').put({ id, ...video });
+        };
+      });
+    },
+
     // Change some details of a take. Does nothing if it has been deleted.
     async update(id, changes) {
       await write(['info'], (tx) => {
@@ -91,13 +105,13 @@ export function createTakeStore(name = 'karaoke-takes') {
       const info = await read('info', (s) => s.get(id));
       const audio = await read('audio', (s) => s.get(id));
       if (!info || !audio) throw new Error('That take is no longer there.');
-      return { info, left: toFloat(audio.left), right: toFloat(audio.right), voice: toFloat(audio.voice) };
+      const video = info.hasVideo ? await read('video', (s) => s.get(id)) : null;
+      return { info, video: video || null, left: toFloat(audio.left), right: toFloat(audio.right), voice: toFloat(audio.voice) };
     },
 
     async remove(id) {
-      await write(['info', 'audio'], (tx) => {
-        tx.objectStore('info').delete(id);
-        tx.objectStore('audio').delete(id);
+      await write(['info', 'audio', 'video'], (tx) => {
+        for (const store of ['info', 'audio', 'video']) tx.objectStore(store).delete(id);
       });
     },
   };

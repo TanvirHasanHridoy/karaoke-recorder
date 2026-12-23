@@ -24,8 +24,28 @@
         { kind: 'audioinput', deviceId: 'default', label: 'Default - Headset Microphone' },
         { kind: 'audioinput', deviceId: 'usb', label: 'USB Condenser Mic' },
       ];
+      // A drawn stand-in for the camera: a face that sways.
+      navigator.mediaDevices.getUserMedia = async () => {
+        const canvas = Object.assign(document.createElement('canvas'), { width: 1280, height: 720 });
+        const g = canvas.getContext('2d');
+        setInterval(() => {
+          const t = performance.now() / 1000;
+          g.fillStyle = '#3b4a66';
+          g.fillRect(0, 0, 1280, 720);
+          g.fillStyle = '#e8b896';
+          g.beginPath();
+          g.arc(640 + 60 * Math.sin(t), 360, 180, 0, 7);
+          g.fill();
+          g.fillStyle = '#5a2020';
+          g.beginPath();
+          g.ellipse(640 + 60 * Math.sin(t), 440, 50, 10 + 25 * Math.abs(Math.sin(t * 4)), 0, 0, 7);
+          g.fill();
+        }, 33);
+        return canvas.captureStream(30);
+      };
       window.chrome = {
         runtime: {
+          connect: () => ({}),
           sendMessage: async (msg) => {
             if (msg.type !== 'status') window.sent.push(msg);
             if (live) return live(msg);
@@ -58,7 +78,11 @@
           session: { get: async () => ({}), set: async () => {}, onChanged: { addListener() {} } },
         },
         tabs: { get: async () => ({ title: 'My Song (Karaoke Version) - YouTube', url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' }), create() {} },
-        scripting: { executeScript: async () => {} },
+        scripting: { executeScript: async ({ args }) => {
+          window.sent.push({ type: `video ${args[0]}` });
+          if (typeof args[0] === 'number') window.rate = args[0];
+          return [{ result: window.rate || 1 }];
+        } },
       };
 
       let live = null;
@@ -92,6 +116,7 @@
         window.engine = createEngine({
           store: createTakeStore('panel-check'),
           getTabStream: async () => stream(music),
+          getCameraStream: async () => navigator.mediaDevices.getUserMedia({ video: true }),
           getMicStream: async () => stream(sing(phrase, { noise: 0.003, level: 0.08 })),
         });
         const { handlers } = window.engine;

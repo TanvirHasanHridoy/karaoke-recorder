@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Key, pitch line and video check</title>
+    <style>
+      body { font: 14px/1.5 system-ui, sans-serif; padding: 20px; }
+      .pass { color: #067647; }
+      .fail { color: #b42318; font-weight: 600; }
+      button { font: inherit; padding: 8px 16px; }
+    </style>
+  </head>
+  <body>
+    <h1>Key change, live pitch line and webcam video check</h1>
+    <p>Uses generated sound and a drawn "camera". You will hear short sounds.</p>
+    <button id="run">Run</button>
+    <pre id="out"></pre>
+    <script type="module">
+      import { createEngine } from '../../extension/engine.js';
+      import { finishVideo, startVideo } from '../../extension/video.js';
+      import { createTakeStore } from '../../extension/takes.js';
+      import { detectPitch } from '../../extension/pitch.js';
+      import { sing, sr, midiBetween } from '../helpers/singer.js';
+
+      const out = document.getElementById('out');
+      const lines = [];
+      const results = { pass: 0, fail: 0 };
+      const log = (msg) => {
+        lines.push(msg);
+        out.textContent = lines.join('\n');
+      };
+      const check = (ok, msg) => {
+        results[ok ? 'pass' : 'fail']++;
+        log(`${ok ? 'PASS' : 'FAIL'}  ${msg}`);
+      };
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const note = (x, a, b) => midiBetween(detectPitch(x, sr), a, b);
+
+      function loopStream(samples) {
+        const ctx = new AudioContext({ sampleRate: sr });
+        const buffer = new AudioBuffer({ numberOfChannels: 1, length: samples.length, sampleRate: sr });
+        buffer.copyToChannel(samples, 0);
+        const src = new AudioBufferSourceNode(ctx, { buffer, loop: true });
+        const dest = ctx.createMediaStreamDestination();
+        src.connect(dest);
+        src.start();
+        return { stream: dest.stream, ctx };
+      }
+
+      async function run() {
+        document.getElementById('run').disabled = true;
+        try {
+          await new Promise((r) => (indexedDB.deleteDatabase('video-check').onsuccess = r));
+          const store = createTakeStore('video-check');
+          const music = loopStream(sing([{ midi: 57, seconds: 10 }], { level: 0.2 }));
+          const mic = loopStream(sing([{ midi: 62, cents: 20, seconds: 10 }], { level: 0.1 }));
+
+          // The "camera": dark grey, with a white flash when told.
+          const canvas = Object.assign(document.createElement('canvas'), { width: 1280, height: 720 });
+          const g = canvas.getContext('2d');
+          let flash = false, tick = 0;
+          const paint = setInterval(() => {
+            g.fillStyle = flash ? '#fff' : ++tick % 2 ? '#222' : '#242424';
+            g.fillRect(0, 0, 1280, 720);
+          }, 16);
+          const camera = canvas.captureStream(30);
+          let beep = null;
+          const { handlers: e, state } = createEngine({
+            store,
+            getTabStream: async () => music.stream,
+            getCameraStream: async () => camera.clone(),
+            getMicStream: async () => {
+              // The mic, plus a loud beep on demand to go with the flash.
+              const mixed = state.ctx.createMediaStreamDestination();
+              state.ctx.createMediaStreamSource(mic.stream).connect(mixed);
+              beep = new GainNode(state.ctx, { gain: 0 });
+              const osc = new OscillatorNode(state.ctx, { frequency: 3000 });
+              osc.connect(beep).connect(mixed);
+              osc.start();
+              return mixed.stream;
+            },
+          });
+
+          // --- Key change ---
+          await e.attach({ streamId: 'x', tabId: 1, title: 'Video Song' });
+          await e.openMic({});
+          await e.setSongKey({ semitones: 3 });
+          await sleep(700);
+          await e.start({});
+          await sleep(1500);
+          let refused = '';
+          try {
+            e.setSongKey({ semitones: 1 });
+          } catch (err) {
+            refused = err.message;
+          }
+          await e.stop();
+          check(Math.abs(note(state.take.left, 0.4, 1.3) - 60) < 0.05, `key +3: the recorded music went from note 57 to ${note(state.take.left, 0.4, 1.3).toFixed(2)}`);
+          check(e.status().semitones === 3 && /during a recording/.test(refused), 'the key is locked while recording');
+          await e.setSongKey({ semitones: 0 });
+          await sleep(200);
+
+          // --- Pitch line and video ---
+          await e.setCamera({ on: true });
+          await e.start({});
+          await sleep(2500);
+          const st = e.status();
+          const sung = st.pitchLine.points.filter(([, midi]) => midi);
+          const share = sung.filter(([, midi]) => Math.abs(midi - 62.2) < 0.15).length / st.pitchLine.points.length;
+          const late = st.elapsed - st.pitchLine.points.at(-1)[0];
+          check(share > 0.95, `pitch line: ${(share * 100).toFixed(0)}% of points on the sung note (62.2)`);
+          check(late < 0.2, `pitch line is ${(late * 1000).toFixed(0)} ms behind`);
+
+          const at = state.ctx.currentTime + 0.1;
+          beep.gain.setValueAtTime(0.8, at);
+          beep.gain.setValueAtTime(0, at + 0.3);
+          while (state.ctx.currentTime < at) await sleep(1);
+          flash = true;
+          await sleep(300);
+          flash = false;
+          await sleep(1500);
+          await e.stop();
+          const take = state.take;
+          check(e.status().videoPending, 'the take opens at once while its video is prepared');
+          for (let i = 0; i < 100 && take.videoPending; i++) await sleep(50);
+          check(!!take.video && !state.saveError, `the video was kept (${take.video?.blob.type}, lead ${take.video?.lead.toFixed(3)} s) ${state.saveError}`);
+          check(Math.abs(note(take.left, 0.5, 2) - 57) < 0.05, 'back at the original key');
+
+          // --- Download ---
+          const exported = await e.export({ kind: 'mix', format: 'video', preset: 'natural', noiseReduction: 0, gate: false, voiceOffsetMs: 0 });
+          const blob = await (await fetch(exported.url)).blob();
+          const { Input, BlobSource, AudioBufferSink, MP4, WEBM } = await import('../../extension/lib/mediabunny.js');
+          const input = new Input({ source: new BlobSource(blob), formats: [MP4, WEBM] });
+          const video = await input.getPrimaryVideoTrack();
+          const audio = await input.getPrimaryAudioTrack();
+          const label = await video.getCodecParameterString();
+          log(`      ${exported.extension}: ${label} + ${await audio.getCodec()}, ${(blob.size / 1024).toFixed(0)} KB`);
+          check(exported.extension !== 'mp4' || label.startsWith('avc1'), 'the MP4 is labelled in the way every player knows');
+
+          // When the beep starts, from the sound track: how strong 3 kHz is, every 5 ms.
+          const tone = [];
+          for await (const { buffer, timestamp } of new AudioBufferSink(audio).buffers()) {
+            const x = buffer.getChannelData(0);
+            const size = Math.round(buffer.sampleRate / 200);
+            for (let from = 0; from + size <= x.length; from += size) {
+              let c = 0, d = 0;
+              for (let i = 0; i < size; i++) {
+                const w = (2 * Math.PI * 3000 * i) / buffer.sampleRate;
+                c += x[from + i] * Math.cos(w);
+                d += x[from + i] * Math.sin(w);
+              }
+              tone.push([timestamp + from / buffer.sampleRate, Math.hypot(c, d)]);
+            }
+          }
+          const loudest = Math.max(...tone.map(([, v]) => v));
+          const beepAt = tone.find(([, v]) => v > loudest / 2)[0];
+          // When the flash starts, by looking at the picture as a player shows it.
+          const player = Object.assign(document.createElement('video'), { muted: true, src: exported.url });
+          await new Promise((resolve, reject) => {
+            player.onloadeddata = resolve;
+            player.onerror = () => reject(new Error('The video does not play.'));
+          });
+          const look = Object.assign(document.createElement('canvas'), { width: 16, height: 9 }).getContext('2d', { willReadFrequently: true });
+          let flashAt = null;
+          for (let t = Math.max(0, beepAt - 0.5); t < beepAt + 0.5 && flashAt === null; t += 1 / 60) {
+            player.currentTime = t;
+            await new Promise((r) => (player.onseeked = r));
+            look.drawImage(player, 0, 0, 16, 9);
+            if (look.getImageData(8, 4, 1, 1).data[0] > 180) flashAt = t;
+          }
+          const apart = flashAt === null ? NaN : (flashAt - beepAt) * 1000;
+          check(Math.abs(apart) < 70, `picture and sound are together (flash ${apart.toFixed(0)} ms after the beep at ${beepAt.toFixed(2)} s)`);
+          const seconds = take.left.length / sr;
+          check(Math.abs(player.duration - seconds - take.video.lead) < 0.2, `length ${player.duration.toFixed(2)} s for a ${seconds.toFixed(2)} s take`);
+
+          // --- A marker click that didn't make it into the file ---
+          const rec = await startVideo(state.ctx, camera.clone());
+          await sleep(1200);
+          const takeStart = rec.clicks[0] + 0.4;
+          const raw = await rec.stop();
+          const normal = await finishVideo(raw, { ...rec, takeStart });
+          const silenced = (which) => {
+            // Same file, but pretend a click is missing by hiding it from the decoder.
+            const original = AudioBuffer.prototype.getChannelData;
+            AudioBuffer.prototype.getChannelData = function (c) {
+              const x = original.call(this, c);
+              const peak = x.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+              if (peak < 0.1) return x;
+              const hide = which === 'both' || !silenced.done;
+              silenced.done = true;
+              return hide ? new Float32Array(x.length) : x;
+            };
+            return () => {
+              AudioBuffer.prototype.getChannelData = original;
+              silenced.done = false;
+            };
+          };
+          let restore = silenced('first');
+          const byEnd = await finishVideo(raw, { ...rec, takeStart }).finally(() => restore());
+          restore = silenced('both');
+          const estimate = await finishVideo(raw, { ...rec, takeStart }).finally(() => restore());
+          const off = (r) => Math.round((r.lead - normal.lead) * 1000);
+          check(normal.exact && byEnd.exact && Math.abs(off(byEnd)) <= 2, `without the first click, the last one gives the same timing (${off(byEnd)} ms apart)`);
+          check(!estimate.exact && Math.abs(off(estimate)) < 80, `without any click the video is kept, with an estimate ${off(estimate)} ms off`);
+
+          // --- Saved with the take ---
+          await sleep(300);
+          const { takes } = await e.listTakes();
+          const saved = takes.find((t) => t.id === take.id);
+          const other = createEngine({ store });
+          await other.handlers.openTake({ id: take.id });
+          check(saved.hasVideo && other.state.take.video?.blob.size === take.video.blob.size, 'the video is saved with the take');
+          let noVideo = '';
+          await other.handlers.openTake({ id: takes.at(-1).id });
+          await other.handlers.export({ format: 'video' }).catch((err) => (noVideo = err.message));
+          check(/no video/.test(noVideo) && !other.handlers.status().video, 'a take without video says so');
+
+          // --- Closing the panel ---
+          const cameraTrack = state.camera.stream.getVideoTracks()[0];
+          const micTrack = state.micStream.getAudioTracks()[0];
+          await e.start({});
+          e.setPanelOpen({ open: false });
+          await sleep(700);
+          check(cameraTrack.readyState === 'live' && micTrack.readyState === 'live', 'closing the panel does not stop a recording');
+          await e.stop();
+          for (let i = 0; i < 100 && state.camera; i++) await sleep(50);
+          check(cameraTrack.readyState === 'ended' && micTrack.readyState === 'ended', 'afterwards the camera and the microphone are switched off');
+          clearInterval(paint);
+          music.ctx.close();
+          mic.ctx.close();
+        } catch (err) {
+          check(false, `error: ${err.stack || err}`);
+        }
+        log(`\n${results.pass} passed, ${results.fail} failed`);
+        out.className = results.fail ? 'fail' : 'pass';
+        document.title = results.fail ? 'FAILED' : 'PASSED';
+      }
+
+      document.getElementById('run').addEventListener('click', run);
+    </script>
+  </body>
+</html>

@@ -16,6 +16,9 @@
       <symbol id="i-rewind" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /></symbol>
       <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
       <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5" /></symbol>
+      <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14" /></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14" /></symbol>
+      <symbol id="i-video" viewBox="0 0 24 24"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5" /><rect x="2" y="6" width="14" height="12" rx="2" /></symbol>
       <symbol id="i-trash" viewBox="0 0 24 24"><path d="M10 11v6M14 11v6M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></symbol>
       <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" /></symbol>
       <symbol id="i-timer" viewBox="0 0 24 24"><path d="M10 2h4M12 14l3-3" /><circle cx="12" cy="14" r="8" /></symbol>
@@ -64,13 +67,37 @@
         </div>
       </section>
 
+      <section class="song-controls">
+        <div class="stepper" role="group" aria-label="Key">
+          <span>Key</span>
+          <button id="keyDown" type="button" aria-label="Key down"><svg class="icon"><use href="#i-minus" /></svg></button>
+          <output id="keyOut"></output>
+          <button id="keyUp" type="button" aria-label="Key up"><svg class="icon"><use href="#i-plus" /></svg></button>
+        </div>
+        <div class="stepper" role="group" aria-label="Speed">
+          <span>Speed</span>
+          <button id="speedDown" type="button" aria-label="Speed down"><svg class="icon"><use href="#i-minus" /></svg></button>
+          <output id="speedOut"></output>
+          <button id="speedUp" type="button" aria-label="Speed up"><svg class="icon"><use href="#i-plus" /></svg></button>
+        </div>
+      </section>
+
+      <section id="cameraBox" class="camera" hidden>
+        <video id="cameraView" autoplay muted playsinline></video>
+      </section>
+
       <section class="live">
         <div id="timer" class="timer">0:00</div>
+        <canvas id="pitchLine" class="pitch-line" aria-hidden="true"></canvas>
+        <p id="noteNow" class="note-now"></p>
         <canvas id="liveWave" class="wave" aria-hidden="true"></canvas>
+        <p id="lineHint" class="hint center"></p>
       </section>
 
       <section class="card player">
         <p class="take-title"><span id="takeTitle"></span></p>
+        <video id="takeVideo" class="take-video" muted playsinline hidden></video>
+        <p id="videoNote" class="hint" hidden>Preparing the video…</p>
         <div id="seekWrap" class="seek">
           <canvas id="takeWave" class="wave" aria-hidden="true"></canvas>
           <input type="range" id="seek" min="0" max="1" step="0.01" value="0" aria-label="Position in your take" />
@@ -96,7 +123,7 @@
         </div>
         <div class="redo-choose">
           <p><strong id="partLabel"></strong></p>
-          <p class="hint">Drag on the waveform to mark the part. You hear 4 seconds before it, then sing.</p>
+          <p class="hint">Drag on the waveform to mark the part. You hear 4 seconds before it, then sing.<span id="redoVideoNote" hidden> The video keeps showing your first try.</span></p>
           <div class="pair">
             <button id="redoGo" class="btn small record-part"><i class="rec-dot"></i>Record this part</button>
             <button id="redoClose" class="btn small">Cancel</button>
@@ -146,6 +173,18 @@
           <span>Start the video from the beginning</span>
           <input type="checkbox" role="switch" id="restartVideo" checked />
         </label>
+        <div>
+          <label class="option">
+            <svg class="icon"><use href="#i-video" /></svg>
+            <span>Record video with my camera</span>
+            <input type="checkbox" role="switch" id="camera" />
+          </label>
+          <div id="cameraRow" class="select camera-select" hidden>
+            <select id="cameraSelect" aria-label="Camera"></select>
+            <svg class="icon"><use href="#i-chevron" /></svg>
+          </div>
+          <p id="cameraError" class="error" role="alert" hidden></p>
+        </div>
         <label class="option">
           <svg class="icon"><use href="#i-headphones" /></svg>
           <span>Hear myself while singing<small>Not for Bluetooth headphones, the delay is too long</small></span>
@@ -247,7 +286,7 @@
         <button id="downloadMix" class="btn primary"><svg class="icon"><use href="#i-download" /></svg><span>Download</span></button>
         <button id="downloadVoice" class="btn"><span>Voice only</span></button>
         <div class="select">
-          <select id="format" aria-label="File type"><option value="mp3">MP3</option><option value="wav">WAV</option></select>
+          <select id="format" aria-label="File type"><option value="mp3">MP3</option><option value="wav">WAV</option><option value="video" hidden disabled>Video</option></select>
           <svg class="icon"><use href="#i-chevron" /></svg>
         </div>
       </div>

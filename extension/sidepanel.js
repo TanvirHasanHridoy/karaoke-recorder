@@ -2,14 +2,17 @@
 // sends it commands and polls its status.
 
 import { PRESETS, DEFAULT_PRESET, presetControls } from './effects.js';
-import { NOTE_NAMES } from './pitch.js';
+import { NOTE_NAMES, scaleOf } from './pitch.js';
+import { cameraRequest } from './video.js';
 
 const $ = (id) => document.getElementById(id);
 const el = Object.fromEntries(
   [
     'tabs', 'tabRecord', 'tabTake', 'tabSaved', 'connectError', 'saveError', 'findSongs',
     'tabTitle', 'songThumb', 'micPermission', 'grantMic', 'micRow', 'micSelect', 'voiceLevel',
-    'timer', 'liveWave', 'countdown', 'restartVideo', 'monitor',
+    'keyDown', 'keyUp', 'keyOut', 'speedDown', 'speedUp', 'speedOut',
+    'camera', 'cameraBox', 'cameraView', 'cameraRow', 'cameraSelect', 'cameraError', 'takeVideo', 'videoNote', 'redoVideoNote',
+    'timer', 'pitchLine', 'noteNow', 'lineHint', 'liveWave', 'countdown', 'restartVideo', 'monitor',
     'presets', 'reverb', 'reverbOut', 'echo', 'echoOut', 'warmth', 'warmthOut', 'brightness', 'brightnessOut', 'doubling', 'doublingOut',
     'pitchAmount', 'pitchAmountOut', 'pitchKey', 'keyNote', 'harmony', 'harmonyRow', 'harmonyVolume', 'harmonyVolumeOut',
     'redoBtn', 'undoBtn', 'part', 'partFill', 'partFrom', 'partTo', 'partLabel', 'redoGo', 'redoClose', 'redoCue', 'redoError', 'redoCancel',
@@ -106,12 +109,13 @@ el.findSongs.addEventListener('click', () =>
 
 async function loadSettings() {
   const saved = await chrome.storage.local.get([
-    'restartVideo', 'countdown', 'monitor', 'micDeviceId', 'voiceOffsetMs', 'format', 'sound', 'preset',
+    'restartVideo', 'countdown', 'camera', 'monitor', 'micDeviceId', 'voiceOffsetMs', 'format', 'sound', 'preset',
   ]);
   if (typeof saved.restartVideo === 'boolean') el.restartVideo.checked = saved.restartVideo;
   if (typeof saved.monitor === 'boolean') el.monitor.checked = saved.monitor;
   if (typeof saved.countdown === 'boolean') el.countdown.checked = saved.countdown;
-  if (saved.format) el.format.value = saved.format;
+  if (saved.format) savedFormat = el.format.value = saved.format;
+  el.camera.checked = !!saved.camera;
   applySettings(saved.sound || { preset: saved.preset });
   if (typeof saved.voiceOffsetMs === 'number') savedOffsetMs = saved.voiceOffsetMs;
   return saved;
@@ -184,7 +188,12 @@ function onEffectChange() {
 for (const name of CONTROLS) el[name].addEventListener('input', onEffectChange);
 
 el.countdown.addEventListener('change', () => chrome.storage.local.set({ countdown: el.countdown.checked }));
-el.format.addEventListener('change', () => chrome.storage.local.set({ format: el.format.value }));
+let savedFormat = 'mp3';
+el.format.addEventListener('change', () => {
+  if (el.format.value === 'video') return; // only for takes that have one
+  savedFormat = el.format.value;
+  chrome.storage.local.set({ format: savedFormat });
+});
 el.restartVideo.addEventListener('change', () => chrome.storage.local.set({ restartVideo: el.restartVideo.checked }));
 
 el.monitor.addEventListener('change', () => {
@@ -248,7 +257,7 @@ el.micSelect.addEventListener('change', async () => {
 async function controlVideo(action) {
   if (!status.tabId) return;
   try {
-    await chrome.scripting.executeScript({
+    const [result] = await chrome.scripting.executeScript({
       target: { tabId: status.tabId },
       args: [action],
       func: (action) => {
@@ -268,11 +277,153 @@ async function controlVideo(action) {
           video.play();
         } else if (action === 'pause') {
           video.pause();
+        } else if (typeof action === 'number') {
+          video.preservesPitch = true;
+          video.playbackRate = action;
         }
+        return video.playbackRate;
       },
     });
+    return result?.result;
   } catch {
     // Not a YouTube page, or the page isn't ready. Recording still works.
+  }
+}
+
+// ---- Song key and speed ----
+
+let speed = 1;
+
+function renderSong() {
+  const n = status.semitones || 0;
+  el.keyOut.textContent = n === 0 ? 'Original' : signed(n);
+  el.speedOut.textContent = `${Math.round(speed * 100)}%`;
+  el.keyDown.disabled = n <= -6;
+  el.keyUp.disabled = n >= 6;
+  el.speedDown.disabled = speed <= 0.5;
+  el.speedUp.disabled = speed >= 1.5;
+}
+
+async function stepKey(by) {
+  const res = await engine('setSongKey', { semitones: (status.semitones || 0) + by });
+  if (!res.ok) showMessage(el.recordError, res.error);
+  refresh();
+}
+
+async function setSpeed(value) {
+  speed = Math.round(Math.max(0.5, Math.min(1.5, value)) * 20) / 20;
+  renderSong();
+  await controlVideo(speed);
+}
+
+el.keyDown.addEventListener('click', () => stepKey(-1));
+el.keyUp.addEventListener('click', () => stepKey(1));
+el.speedDown.addEventListener('click', () => setSpeed(speed - 0.05));
+el.speedUp.addEventListener('click', () => setSpeed(speed + 0.05));
+
+// The speed can also be changed in YouTube's own menu.
+async function readSpeed() {
+  if (status.recording) return;
+  const rate = await controlVideo('read');
+  if (rate) speed = rate;
+  renderSong();
+}
+
+addEventListener('focus', readSpeed);
+
+// A new song starts in its own key and speed.
+async function songChanged(first) {
+  if (!first) {
+    if (status.semitones && !status.recording) await engine('setSongKey', { semitones: 0 });
+    if (speed !== 1 && !status.recording) await setSpeed(1);
+  }
+  readSpeed();
+}
+
+// ---- Camera ----
+
+let cameraStream = null; // for the picture in this panel; the engine opens its own
+
+async function showCamera() {
+  cameraStream?.getTracks().forEach((t) => t.stop());
+  cameraStream = null;
+  const on = el.camera.checked && !!status.attached;
+  el.cameraBox.hidden = !on;
+  el.cameraRow.hidden = true;
+  if (!on) return;
+  const deviceId = el.cameraSelect.value || undefined;
+  try {
+    // Exactly what the engine asks for: Chrome shares the camera at the first size requested.
+    cameraStream = await navigator.mediaDevices.getUserMedia({ video: cameraRequest(deviceId) });
+    el.cameraView.srcObject = cameraStream;
+    const cameras = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+    const using = cameraStream.getVideoTracks()[0].getSettings().deviceId;
+    el.cameraSelect.replaceChildren(...cameras.map((d, i) => new Option(d.label || `Camera ${i + 1}`, d.deviceId)));
+    if (using) el.cameraSelect.value = using;
+    el.cameraRow.hidden = cameras.length < 2;
+  } catch (err) {
+    el.cameraBox.hidden = true;
+    throw err;
+  }
+}
+
+async function setCamera() {
+  showMessage(el.cameraError, '');
+  chrome.storage.local.set({ camera: el.camera.checked });
+  try {
+    if (el.camera.checked) {
+      const permission = await navigator.permissions.query({ name: 'camera' });
+      if (permission.state !== 'granted') {
+        // Side panels can't ask; the page can. Switch on as soon as it's allowed.
+        permission.onchange = () => permission.state === 'granted' && setCamera();
+        chrome.tabs.create({ url: 'permission.html?camera' });
+        return;
+      }
+    }
+    await showCamera();
+    const res = await engine('setCamera', { on: el.camera.checked && !!status.attached, deviceId: el.cameraSelect.value || undefined });
+    if (!res.ok) throw new Error(res.error);
+  } catch (err) {
+    el.camera.checked = false;
+    await showCamera();
+    engine('setCamera', { on: false });
+    showMessage(el.cameraError, `Camera: ${err.message}`);
+  }
+}
+
+el.camera.addEventListener('change', setCamera);
+el.cameraSelect.addEventListener('change', setCamera);
+
+// Picture and sound of a take are played by different pages; keep them together.
+function syncVideo(position, playing) {
+  const v = el.takeVideo;
+  if (v.hidden || !v.duration) return;
+  const target = Math.max(0, position + status.video.lead + Number(el.offset.value) / 1000);
+  const off = Math.abs(v.currentTime - target);
+  if (playing) {
+    if (v.paused) v.play().catch(() => {});
+    if (off > 0.12) v.currentTime = target;
+  } else {
+    if (!v.paused) v.pause();
+    if (off > 0.04) v.currentTime = target;
+  }
+}
+
+function renderVideo() {
+  const url = status.video?.url || '';
+  if ((el.takeVideo.dataset.url || '') !== url) {
+    el.takeVideo.dataset.url = url;
+    el.takeVideo.hidden = !url;
+    if (url) el.takeVideo.src = url;
+    else el.takeVideo.removeAttribute('src');
+  }
+  el.videoNote.hidden = !status.videoPending;
+  el.redoVideoNote.hidden = !url;
+  const option = el.format.querySelector('[value=video]');
+  if (option.disabled === !!url) {
+    option.disabled = option.hidden = !url;
+    if (url) el.format.value = 'video';
+    else if (el.format.value === 'video') el.format.value = savedFormat;
   }
 }
 
@@ -607,7 +758,7 @@ function savedRow(take) {
   const date = document.createElement('span');
   date.textContent = new Date(take.date).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
   const length = document.createElement('span');
-  length.textContent = formatTime(take.duration);
+  length.textContent = `${take.hasVideo ? 'Video ' : ''}${formatTime(take.duration)}`;
   details.append(date, length);
   open.append(title, details);
   open.addEventListener('click', async () => {
@@ -684,6 +835,7 @@ el.playBtn.addEventListener('click', async () => {
 el.seek.addEventListener('input', () => {
   seeking = true;
   drawTake(Number(el.seek.value));
+  syncVideo(Number(el.seek.value), false);
 });
 
 el.seek.addEventListener('change', async () => {
@@ -700,6 +852,7 @@ function renderTransport() {
   el.playBtn.setAttribute('aria-label', p.playing ? 'Pause' : 'Play');
   if (p.playing) animatePlayback();
   else if (!seeking) drawTake(p.position || 0);
+  if (!seeking) syncVideo(p.position || 0, !!p.playing);
 }
 
 // Status arrives a few times a second; move smoothly in between.
@@ -730,10 +883,11 @@ let colors = null;
 
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => (colors = null));
 
-function drawBars(canvas, bars, playedTo) {
+// Matches a canvas to its size on screen and clears it.
+function fitCanvas(canvas) {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
-  if (!width) return;
+  if (!width) return null;
   const dpr = devicePixelRatio || 1;
   if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
     canvas.width = Math.round(width * dpr);
@@ -741,11 +895,20 @@ function drawBars(canvas, bars, playedTo) {
   }
   if (!colors) {
     const css = getComputedStyle(document.documentElement);
-    colors = { music: css.getPropertyValue('--music'), voice: css.getPropertyValue('--sung') };
+    const color = (name) => css.getPropertyValue(name).trim();
+    colors = { music: color('--music'), voice: color('--sung'), muted: color('--muted'), line: color('--line') };
   }
   const g = canvas.getContext('2d');
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, width, height);
+  return g;
+}
+
+function drawBars(canvas, bars, playedTo) {
+  const g = fitCanvas(canvas);
+  if (!g) return;
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
 
   const step = width / bars.length;
   const w = Math.max(1.5, step * 0.62);
@@ -772,6 +935,103 @@ function drawTake(position) {
   if (takeWave) drawBars(el.takeWave, takeWave.music.map((m, i) => [m, takeWave.voice[i] * 0.8]), played);
 }
 
+// The note you're singing, against the notes of the song's key.
+const LINE_SECONDS = 5;
+const LINE_NOTES = 14; // how many semitones fit in the graph
+let lineCentre = null;
+let lineRunning = false;
+
+function animateLine() {
+  if (lineRunning) return;
+  lineRunning = true;
+  lineCentre = null;
+  const frame = () => {
+    if (!status.recording || !status.pitchLine) {
+      lineRunning = false;
+      return;
+    }
+    drawLine(status.elapsed + (performance.now() - statusAt) / 1000);
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+
+function drawLine(now) {
+  const { points, key } = status.pitchLine;
+  const sure = key?.sure ? key : null;
+  const allowed = sure ? scaleOf(sure) : new Array(12).fill(true);
+  const tuning = (key?.tuningCents || 0) / 100;
+  const canvas = el.pitchLine;
+  const g = fitCanvas(canvas);
+  if (!g) return;
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  const LABELS = 30;
+
+  // Keep what you sing in view, moving slowly.
+  const sung = points.filter(([, midi]) => midi).map(([, midi]) => midi).sort((a, b) => a - b);
+  const middle = sung.length ? sung[sung.length >> 1] : 60;
+  lineCentre = lineCentre === null || !sung.length ? (lineCentre ?? middle) : lineCentre + (middle - lineCentre) * 0.03;
+  const y = (midi) => height / 2 - ((midi - lineCentre) / LINE_NOTES) * height;
+  // Pitches arrive a moment late; stay behind so the line never jumps.
+  const x = (time) => width - 8 - ((now - 0.35 - time) / LINE_SECONDS) * (width - LABELS);
+
+  g.font = '600 11px Figtree, sans-serif';
+  g.textBaseline = 'middle';
+  for (let n = Math.ceil(lineCentre - LINE_NOTES / 2); n <= lineCentre + LINE_NOTES / 2; n++) {
+    const name = ((n % 12) + 12) % 12;
+    if (!allowed[name]) continue;
+    g.fillStyle = colors.line;
+    g.fillRect(LABELS, y(n + tuning) - 0.5, width - LABELS, 1);
+    if (y(n) < 6 || y(n) > height - 6) continue;
+    if (!sure && [1, 3, 6, 8, 10].includes(name)) continue;
+    g.fillStyle = colors.muted;
+    g.fillText(NOTE_NAMES[name], 4, y(n + tuning));
+  }
+
+  const nearest = (midi) => {
+    let best = 99;
+    for (let n = Math.floor(midi - tuning) - 1; n <= midi - tuning + 2; n++) {
+      const off = midi - tuning - n;
+      if (allowed[((n % 12) + 12) % 12] && Math.abs(off) < Math.abs(best)) best = off;
+    }
+    return best;
+  };
+  g.save();
+  g.beginPath();
+  g.rect(LABELS, 0, width - LABELS, height);
+  g.clip();
+  g.lineWidth = 4;
+  g.lineCap = 'round';
+  for (let i = 1; i < points.length; i++) {
+    const [t0, a] = points[i - 1];
+    const [t1, b] = points[i];
+    if (!a || !b || t1 - t0 > 0.05 || Math.abs(a - b) > 1.5) continue;
+    g.strokeStyle = Math.abs(nearest(b)) <= 0.3 ? colors.voice : colors.muted;
+    g.beginPath();
+    g.moveTo(x(t0), y(a));
+    g.lineTo(x(t1), y(b));
+    g.stroke();
+  }
+  g.restore();
+
+  // The note right now, from the last moments.
+  const recent = points.slice(-15).filter(([t, midi]) => midi && now - t < 0.8).map(([, midi]) => midi).sort((a, b) => a - b);
+  if (recent.length >= 5) {
+    const midi = recent[recent.length >> 1];
+    const off = nearest(midi);
+    const note = Math.round(midi - tuning - off);
+    const how = Math.abs(off) <= 0.3 ? '' : off < 0 ? ', a bit low' : ', a bit high';
+    el.noteNow.textContent = `${NOTE_NAMES[((note % 12) + 12) % 12]}${how}`;
+  } else if (!recent.length) {
+    el.noteNow.textContent = '';
+  }
+  el.lineHint.textContent = sure
+    ? `The lines are the notes of ${NOTE_NAMES[sure.root]} ${sure.mode}. Your line turns grey when you're off them.`
+    : key
+      ? "Your line turns grey when you're off a note."
+      : "Your line turns grey when you're off a note. Listening for the song's key…";
+}
+
 const LIVE_BARS = 64;
 
 function drawLive() {
@@ -796,7 +1056,7 @@ async function download(kind) {
     if (!res.ok) throw new Error(res.error);
     const a = document.createElement('a');
     a.href = res.url;
-    a.download = fileName(res.title, kind, el.format.value);
+    a.download = fileName(res.title, kind, res.extension);
     a.click();
   } catch (err) {
     showMessage(el.recordError, err.message);
@@ -849,6 +1109,7 @@ async function loadWave() {
 
 // ---- Status loop ----
 
+let wasAttached = false;
 let refreshing = false;
 let statusAt = 0;
 
@@ -893,6 +1154,12 @@ async function refreshNow() {
     await listSaved();
   }
   showMessage(el.saveError, status.saveError);
+  renderSong();
+  // The engine starts without a camera; switch it on if it was on last time.
+  if (status.attached !== wasAttached) {
+    wasAttached = status.attached;
+    if (el.camera.checked && !status.recording) setCamera();
+  }
   el.tabTitle.textContent = songName(tabTitle);
   el.tabs.hidden = !(status.hasTake || savedCount) || !!status.recording || !!counting || !!status.redo;
   el.tabTake.disabled = !status.hasTake;
@@ -924,12 +1191,15 @@ async function refreshNow() {
     recordedHere = true;
     el.timer.textContent = formatTime(status.elapsed);
     drawLive();
+    animateLine();
   } else {
     liveHistory = [];
+    el.noteNow.textContent = '';
   }
 
   if (status.hasTake && !status.recording && status.takeId !== shownTakeId) showNewTake();
   if (status.hasTake) {
+    renderVideo();
     if (!status.redo) renderTransport();
     renderKey();
     renderRedo();
@@ -950,6 +1220,7 @@ let shownThumb = '';
 
 function showThumb(videoId) {
   if (videoId === shownThumb) return;
+  songChanged(!shownThumb);
   shownThumb = videoId;
   el.songThumb.hidden = true;
   if (videoId) el.songThumb.src = `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`;
@@ -970,6 +1241,7 @@ async function init() {
   await checkMicPermission();
   if (micGranted) await listMics(saved.micDeviceId ?? '');
   await chrome.runtime.sendMessage({ target: 'background', type: 'startEngine' }).catch(() => {});
+  chrome.runtime.connect({ name: 'panel' }); // tells the engine when this panel closes
   const { connectError } = await chrome.storage.session.get('connectError');
   showMessage(el.connectError, connectError);
   await refresh();

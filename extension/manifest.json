@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Karaoke Recorder",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Sing along with karaoke videos on YouTube and record your voice together with the music.",
   "minimum_chrome_version": "116",
   "icons": {

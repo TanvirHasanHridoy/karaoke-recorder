@@ -11,7 +11,7 @@ async function ensureOffscreen() {
       .createDocument({
         url: OFFSCREEN_URL,
         reasons: ['USER_MEDIA'],
-        justification: 'Capture the song tab audio and the microphone to record karaoke.',
+        justification: 'Capture the song tab audio, the microphone and, if you turn it on, the camera to record karaoke.',
       })
       .finally(() => {
         creatingOffscreen = null;
