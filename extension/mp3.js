@@ -4,7 +4,7 @@ import { Mp3Encoder } from './lib/lamejs.js';
 
 const BLOCK = 1152; // samples per MP3 frame
 
-export function encodeMp3(channels, sampleRate, { kbps = 192 } = {}) {
+export function encodeMp3(channels, sampleRate, { kbps = 128 } = {}) {
   const encoder = new Mp3Encoder(channels.length, sampleRate, kbps);
   const n = channels[0].length;
   const parts = [];

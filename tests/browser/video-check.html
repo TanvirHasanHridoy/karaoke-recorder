@@ -18,6 +18,7 @@
     <script type="module">
       import { createEngine } from '../../extension/engine.js';
       import { finishVideo, startVideo } from '../../extension/video.js';
+      import { downloadSize } from '../../extension/audio-utils.js';
       import { createTakeStore } from '../../extension/takes.js';
       import { detectPitch } from '../../extension/pitch.js';
       import { sing, sr, midiBetween } from '../helpers/singer.js';
@@ -136,6 +137,9 @@
           const label = await video.getCodecParameterString();
           log(`      ${exported.extension}: ${label} + ${await audio.getCodec()}, ${(blob.size / 1024).toFixed(0)} KB`);
           check(exported.extension !== 'mp4' || label.startsWith('avc1'), 'the MP4 is labelled in the way every player knows');
+
+          const expected = downloadSize('video', take.left.length / sr, sr, e.status().video.bytes);
+          check(Math.abs(blob.size / expected - 1) < 0.15, `size ${(blob.size / 1e6).toFixed(2)} MB, the panel says ${(expected / 1e6).toFixed(2)} MB`);
 
           // When the beep starts, from the sound track: how strong 3 kHz is, every 5 ms.
           const tone = [];

@@ -92,3 +92,15 @@ export function barLevels(samples, bars) {
   const max = Math.max(...out);
   return max > 1e-5 ? out.map((v) => v / max) : out;
 }
+
+// ---------- Download sizes ----------
+
+export const MP3_KBPS = { mp3: 128, 'mp3-high': 192 };
+export const VIDEO_SOUND_KBPS = 128;
+
+// Size in bytes of a download, before making it. `videoBytes` is the take's camera video.
+export function downloadSize(format, seconds, sampleRate, videoBytes = 0) {
+  if (format === 'wav') return 44 + Math.round(seconds * sampleRate) * 4;
+  if (format === 'video') return videoBytes + (seconds * VIDEO_SOUND_KBPS * 1000) / 8;
+  return (seconds * MP3_KBPS[format] * 1000) / 8;
+}
