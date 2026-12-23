@@ -122,15 +122,15 @@ main { flex: 1; display: flex; flex-direction: column; gap: 22px; padding: 2px 1
 .welcome, .live, .player, .tune, .saved, .dock-take, .btn.dock-redo { display: none; }
 [data-view='take'] .player, [data-view='take'] .tune { display: block; }
 [data-view='take'] .dock-take { display: grid; }
-[data-view='take'] :is(.setup, .options, .dock-record) { display: none; }
+[data-view='take'] :is(.setup, .options, .song-controls, .camera, .dock-record) { display: none; }
 [data-view='saved'] .saved { display: block; }
-[data-view='saved'] :is(.setup, .effects, .options, .dock) { display: none; }
+[data-view='saved'] :is(.setup, .effects, .options, .song-controls, .camera, .dock) { display: none; }
 [data-view='record'][data-state='offline'] .welcome { display: flex; }
-[data-view='record'][data-state='offline'] :is(.setup, .effects, .options, .dock-record) { display: none; }
+[data-view='record'][data-state='offline'] :is(.setup, .effects, .options, .song-controls, .camera, .dock-record) { display: none; }
 [data-view='record'][data-state='offline'] .dock:not(:has(.error:not([hidden]))) { display: none; }
 :is([data-state='recording'], [data-state='counting']) .live { display: block; }
-:is([data-state='recording'], [data-state='counting']) :is(.mic, .options) { display: none; }
-[data-state='counting'] #liveWave { visibility: hidden; }
+:is([data-state='recording'], [data-state='counting']) :is(.mic, .options, .song-controls, .effects) { display: none; }
+[data-state='counting'] .live :not(.timer) { display: none; }
 
 /* Recording one part again: 'choose' while marking it, 'active' while singing */
 .redo-choose, .redo-cue, .part { display: none; }
@@ -232,7 +232,36 @@ main { flex: 1; display: flex; flex-direction: column; gap: 22px; padding: 2px 1
 .meter { grid-column: 2; height: 4px; margin-bottom: 4px; border-radius: 2px; background: var(--soft); overflow: hidden; }
 .meter-fill { height: 100%; background: var(--sung); transform: scaleX(0); transform-origin: left; transition: transform 120ms linear; }
 
+/* ---- Song key and speed, camera ---- */
+
+.song-controls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.stepper {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  align-items: center;
+  padding: 8px 6px 6px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+}
+.stepper span { grid-column: 1 / -1; font-size: 13px; color: var(--muted); text-align: center; }
+.stepper output { font-weight: 650; text-align: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.stepper button { display: grid; place-items: center; height: 32px; border: 0; border-radius: 8px; background: none; cursor: pointer; }
+.stepper button:hover:not(:disabled) { background: var(--soft); }
+.stepper button:disabled { opacity: 0.35; cursor: default; }
+
+.camera video, .take-video { display: block; width: 100%; aspect-ratio: 16 / 9; border-radius: 12px; background: #000; object-fit: cover; }
+.camera video { transform: scaleX(-1); } /* like a mirror; the recording is the right way round */
+.take-video { margin-top: 12px; border-radius: 8px; }
+.camera-select { margin: 0 0 8px 30px; }
+.camera-select select { width: 100%; text-overflow: ellipsis; }
+
 /* ---- Recording ---- */
+
+.pitch-line { display: block; width: 100%; height: 170px; }
+.note-now { height: 28px; margin: 8px 0; text-align: center; font-weight: 650; font-size: 16px; }
+.live .wave { height: 44px; }
+.live .hint { margin-top: 12px; }
 
 .wave { display: block; width: 100%; height: 72px; }
 .timer { font-size: 56px; font-weight: 600; line-height: 1; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; text-align: center; margin: 10px 0 18px; }

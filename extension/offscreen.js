@@ -13,6 +13,14 @@ const { handlers } = createEngine({
   getMicStream: (audio) => navigator.mediaDevices.getUserMedia({ audio }),
 });
 
+// Each open side panel holds a connection, so we notice when the last one closes.
+let panels = 0;
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'panel') return;
+  handlers.setPanelOpen({ open: ++panels > 0 });
+  port.onDisconnect.addListener(() => handlers.setPanelOpen({ open: --panels > 0 }));
+});
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.target !== 'offscreen') return;
   const handler = handlers[msg.type];

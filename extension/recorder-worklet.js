@@ -4,7 +4,7 @@
 // can be matched to scheduled sounds (used to measure delay).
 
 const CHANNELS = 3;
-const BATCH = 8192; // frames per message, a multiple of the 128-frame render quantum
+const BATCH = 4096; // frames per message (85 ms), a multiple of the 128-frame render quantum
 
 class KaraokeRecorder extends AudioWorkletProcessor {
   constructor() {

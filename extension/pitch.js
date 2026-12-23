@@ -141,7 +141,7 @@ export function detectKey(left, right, sampleRate) {
 
 const HOP_SECONDS = 0.01;
 
-export function detectPitch(voice, sampleRate, { minHz = 70, maxHz = 1000 } = {}) {
+export function detectPitch(voice, sampleRate, { minHz = 70, maxHz = 1000, quietest = 1e-4 } = {}) {
   const hop = Math.round(sampleRate * HOP_SECONDS);
   const frames = Math.floor(voice.length / hop) + 1;
   const f0 = new Float32Array(frames);
@@ -163,7 +163,7 @@ export function detectPitch(voice, sampleRate, { minHz = 70, maxHz = 1000 } = {}
     levels[f] = Math.sqrt(e / W);
   }
   const sorted = Float32Array.from(levels).sort();
-  const quiet = Math.max(1e-4, sorted[Math.floor(frames * 0.95)] * 0.015);
+  const quiet = Math.max(quietest, sorted[Math.floor(frames * 0.95)] * 0.015);
 
   for (let f = 0; f < frames; f++) {
     if (levels[f] < quiet) continue;
@@ -275,7 +275,8 @@ function scaleStep(note, steps, allowed) {
   return n;
 }
 
-const scaleOf = (key) => {
+// Which of the 12 notes are in a key.
+export const scaleOf = (key) => {
   const allowed = new Array(12).fill(false);
   for (const d of key.mode === 'minor' ? MINOR : MAJOR) allowed[(key.root + d) % 12] = true;
   return allowed;

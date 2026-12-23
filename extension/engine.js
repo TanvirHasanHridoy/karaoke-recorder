@@ -2,7 +2,9 @@
 // browser tests with generated audio in place of the tab and the microphone.
 //
 // Graph:
-//   tab audio ──┬──────────────────────────────► speakers (keeps the tab audible)
+//   tab audio ─ (key changer) ─┐
+//   music ◄────────────────────┘
+//   music ──────┬──────────────────────────────► speakers (keeps the tab audible)
 //               ├─ splitter ─► merger ch0/ch1 ─┐
 //               └─ musicAnalyser               │
 //   mic ────────┬─ merger ch2 ─────────────────┴─► recorder worklet (3 channels, sample-aligned)
@@ -22,6 +24,8 @@ import { estimateLatency, makeClick } from './dsp.js';
 import { VOICE_DEFAULTS, voiceKeyOf } from './voice-processing.js';
 import { gather, loudness, singingParts } from './loudness.js';
 import { createTakeStore } from './takes.js';
+import { detectPitch } from './pitch.js';
+import { addSound, cameraRequest, finishVideo, startVideo, warmUp } from './video.js';
 
 const SAMPLE_RATE = 48000; // the AI noise remover needs it, and takes stay interchangeable
 const MIN_TAKE_SECONDS = 0.5;
@@ -52,6 +56,7 @@ function startWorker() {
 export function createEngine({
   getTabStream,
   getMicStream,
+  getCameraStream = (video) => navigator.mediaDevices.getUserMedia({ video }),
   workletUrl = new URL('./recorder-worklet.js', import.meta.url).href,
   store = createTakeStore(),
 }) {
@@ -70,6 +75,15 @@ export function createEngine({
     title: '',
     tabStream: null,
     tabNodes: [],
+    musicIn: null, // the tab's sound as captured
+    music: null, // what you hear and record, after the key changer
+    keyChanger: null,
+    semitones: 0,
+
+    panelOpen: true,
+    camera: null, // { stream, deviceId } while video is on
+    video: null, // the running video recording
+    line: null, // live pitch line: { points, rest, at, key }
 
     micStream: null,
     micNodes: [],
@@ -110,6 +124,7 @@ export function createEngine({
     }
     const ctx = new AudioContext({ latencyHint: 'interactive', sampleRate: SAMPLE_RATE });
     await ctx.audioWorklet.addModule(workletUrl);
+    await ctx.audioWorklet.addModule(new URL('./shifter-worklet.js', import.meta.url).href);
 
     const merger = ctx.createChannelMerger(3);
     const recorder = new AudioWorkletNode(ctx, 'karaoke-recorder', {
@@ -156,6 +171,7 @@ export function createEngine({
       if (!s.capture) return;
       data.channels.forEach((ch, i) => s.capture.chunks[i].push(ch));
       s.capture.frames += data.channels[0].length;
+      if (s.recording) followPitch(data.channels);
     } else if (data.type === 'started') {
       if (s.capture) s.capture.startFrame = data.frame;
     } else if (data.type === 'stopped' && s.stopWaiter) {
@@ -236,19 +252,54 @@ export function createEngine({
     const stream = await getTabStream(streamId);
     const { ctx } = s;
     const src = ctx.createMediaStreamSource(stream);
+    const music = new GainNode(ctx, { channelCount: 2, channelCountMode: 'explicit' });
     const split = ctx.createChannelSplitter(2);
-    src.connect(ctx.destination); // capturing mutes the tab, so play it back
-    src.connect(split);
+    src.connect(music);
+    music.connect(ctx.destination); // capturing mutes the tab, so play it back
+    music.connect(split);
     split.connect(s.merger, 0, 0);
     split.connect(s.merger, 1, 1);
-    src.connect(s.musicAnalyser);
+    music.connect(s.musicAnalyser);
 
     stream.getAudioTracks()[0]?.addEventListener('ended', () => {
       if (s.tabStream === stream) detach();
     });
 
-    Object.assign(s, { tabStream: stream, tabNodes: [src, split], tabId, title: title || '' });
+    Object.assign(s, {
+      tabStream: stream, tabNodes: [src, music, split], musicIn: src, music, semitones: 0, tabId, title: title || '',
+    });
     return {};
+  }
+
+  // Changes the key of the song while it plays. 0 takes the key changer out completely.
+  function setSongKey({ semitones }) {
+    if (s.recording) throw new Error("The key can't change during a recording.");
+    if (!s.musicIn) throw new Error('Connect to a song tab first.');
+    const wanted = Math.max(-6, Math.min(6, Math.round(semitones)));
+    if (wanted === s.semitones) return {};
+    s.musicIn.disconnect();
+    dropKeyChanger();
+    if (wanted === 0) {
+      s.musicIn.connect(s.music);
+    } else {
+      s.keyChanger = new AudioWorkletNode(s.ctx, 'karaoke-key-changer', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        channelCount: 2,
+        channelCountMode: 'explicit',
+        processorOptions: { semitones: wanted },
+      });
+      s.musicIn.connect(s.keyChanger).connect(s.music);
+    }
+    s.semitones = wanted;
+    return {};
+  }
+
+  function dropKeyChanger() {
+    s.keyChanger?.disconnect();
+    s.keyChanger?.port.postMessage('stop');
+    s.keyChanger = null;
   }
 
   async function detach() {
@@ -258,8 +309,11 @@ export function createEngine({
       } catch {}
     }
     disconnectAll(s.tabNodes);
+    dropKeyChanger();
     s.tabStream?.getTracks().forEach((t) => t.stop());
-    Object.assign(s, { tabStream: null, tabNodes: [], tabId: null, title: '' });
+    Object.assign(s, {
+      tabStream: null, tabNodes: [], musicIn: null, music: null, semitones: 0, tabId: null, title: '',
+    });
     return {};
   }
 
@@ -298,6 +352,93 @@ export function createEngine({
     Object.assign(s, { micStream: null, micNodes: [], micDeviceId: null });
   }
 
+  // ---- Camera ----
+
+  async function setCamera({ on, deviceId }) {
+    if (s.recording) throw new Error("The camera can't change during a recording.");
+    if (on && s.camera && s.camera.deviceId === (deviceId || null)) return {};
+    s.camera?.stream.getTracks().forEach((t) => t.stop());
+    s.camera = null;
+    if (on) {
+      s.camera = { stream: await getCameraStream(cameraRequest(deviceId)), deviceId: deviceId || null };
+      warmUp(s.camera.stream);
+    }
+    return {};
+  }
+
+  // Lines the video up with the take and keeps it with it.
+  async function keepVideo(take, video, startFrame) {
+    take.videoPending = true;
+    try {
+      const raw = await video.stop();
+      const finished = await finishVideo(raw, { ...video, takeStart: startFrame / take.sampleRate });
+      take.video = { ...finished, url: URL.createObjectURL(finished.blob) };
+      await take.saving;
+      if (take.saved) await store.saveVideo(take.id, finished);
+    } catch (err) {
+      s.saveError = `The video of this take couldn't be kept. (${err?.message || err})`;
+    }
+    take.videoPending = false;
+    s.savedChanges++;
+  }
+
+  // ---- Live pitch line ----
+  //
+  // Follows the note you sing while recording, from the same samples that are recorded.
+
+  const LINE_SECONDS = 6;
+
+  function followPitch([left, right, voice]) {
+    const { line } = s;
+    const sr = s.ctx.sampleRate;
+    // The detector needs some sound on both sides of every moment, so overlap the batches.
+    const samples = concatChunks([line.rest, voice]);
+    const margin = 1600;
+    const start = s.capture.frames - samples.length;
+    if (samples.length > 2 * margin + 480) {
+      const { hop, f0 } = detectPitch(samples, sr, { quietest: 0.004 });
+      for (let f = 0; f < f0.length; f++) {
+        const at = f * hop;
+        const time = (start + at) / sr;
+        if (at < margin || at > samples.length - margin || time <= line.at) continue;
+        line.at = time;
+        line.points.push([Number(time.toFixed(2)), f0[f] ? Number((69 + 12 * Math.log2(f0[f] / 440)).toFixed(2)) : 0]);
+      }
+      line.rest = samples.slice(-2 * margin - 480);
+    } else {
+      line.rest = samples;
+    }
+    while (line.points.length && line.points[0][0] < line.at - LINE_SECONDS) line.points.shift();
+    lookForKey(sr);
+  }
+
+  // Works out the song's key from what has played so far: early, then again with more music.
+  const KEY_AFTER = [8, 20, 45];
+
+  function lookForKey(sr) {
+    const { line, capture } = s;
+    if (line.tries >= KEY_AFTER.length || capture.frames < KEY_AFTER[line.tries] * sr) return;
+    line.tries++;
+    const [left, right] = capture.chunks.slice(0, 2).map((list) => concatChunks(list));
+    work('key', { left, right, sampleRate: sr }).then(({ key }) => key && (line.key = key), () => {});
+  }
+
+  // ---- Panel open or closed ----
+
+  // With the panel closed nothing should keep listening or filming, except a recording.
+  function setPanelOpen({ open }) {
+    s.panelOpen = open;
+    releaseDevices();
+    return {};
+  }
+
+  function releaseDevices() {
+    if (s.panelOpen || s.recording || s.redo || s.measuring) return;
+    closeMic();
+    s.camera?.stream.getTracks().forEach((t) => t.stop());
+    s.camera = null;
+  }
+
   // ---- Recording ----
 
   async function start({ deviceId } = {}) {
@@ -312,17 +453,29 @@ export function createEngine({
     closeTake();
 
     s.recording = true;
+    s.line = { points: [], rest: new Float32Array(0), at: 0, key: null, tries: 0 };
+    if (s.camera) {
+      try {
+        s.video = await startVideo(s.ctx, s.camera.stream);
+      } catch (err) {
+        s.recording = false;
+        throw err;
+      }
+    }
     beginCapture();
     return {};
   }
 
   async function stop() {
     if (!s.recording) return {};
-    const { channels } = await endCapture();
+    const { channels, startFrame } = await endCapture();
     s.recording = false;
+    const { video } = s;
+    s.video = null;
     const [left, right, voice] = channels;
     const sampleRate = s.ctx.sampleRate;
     if (left.length < MIN_TAKE_SECONDS * sampleRate) {
+      video?.stop();
       throw new Error('That take was too short. Record for at least a second.');
     }
     s.takeCounter += 1;
@@ -330,7 +483,9 @@ export function createEngine({
       { id: s.takeCounter, title: s.title, date: Date.now(), suggestedOffsetMs: hardwareDelayMs() },
       { left, right, voice }
     );
-    saveTake(s.take);
+    s.take.saving = saveTake(s.take);
+    if (video) keepVideo(s.take, video, startFrame).then(releaseDevices);
+    else releaseDevices();
     return { takeId: s.take.id, duration: left.length / sampleRate };
   }
 
@@ -353,6 +508,9 @@ export function createEngine({
       undo: [],
       sampleRate: SAMPLE_RATE,
       saved: false,
+      saving: null,
+      video: null, // { blob, lead, url }
+      videoPending: false,
     };
   }
 
@@ -360,6 +518,7 @@ export function createEngine({
   function closeTake() {
     s.preview?.unload();
     syncMonitor();
+    if (s.take?.video) URL.revokeObjectURL(s.take.video.url);
     Object.assign(s, { take: null, processed: null, previewTakeId: null, previewVoiceKey: null });
   }
 
@@ -403,11 +562,12 @@ export function createEngine({
     requireIdle();
     if (s.take?.id === id) return {};
     await ensureContext();
-    const { info, ...audio } = await store.load(id);
+    const { info, video, ...audio } = await store.load(id);
     requireIdle();
     closeTake();
     s.take = makeTake(info, audio);
     s.take.saved = true;
+    if (video) s.take.video = { blob: video.blob, lead: video.lead, url: URL.createObjectURL(video.blob) };
     return {};
   }
 
@@ -501,6 +661,7 @@ export function createEngine({
       if (s.capture) await endCapture();
       s.redo = null;
       syncMonitor();
+      releaseDevices();
     }
   }
 
@@ -729,14 +890,18 @@ export function createEngine({
 
     const voices = await processedVoice(take, mix);
     const channels = await renderTake(take, tracks(voices), { kind, ...mix });
+    if (format === 'video' && !take.video) throw new Error('This take has no video.');
     const blob =
-      format === 'mp3'
+      format === 'video'
+        ? await addSound(take.video, channels, take.sampleRate, mix.voiceOffsetMs)
+        : format === 'mp3'
         ? (await work('mp3', { channels, sampleRate: take.sampleRate })).blob
         : new Blob([encodeWav(channels, take.sampleRate)], { type: 'audio/wav' });
     if (s.urls[kind]) URL.revokeObjectURL(s.urls[kind]);
     const url = URL.createObjectURL(blob);
     s.urls[kind] = url;
-    return { url, title: take.title };
+    const extension = { 'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'video/mp4': 'mp4', 'video/webm': 'webm' }[blob.type];
+    return { url, title: take.title, extension };
   }
 
   // ---- Balance ----
@@ -797,6 +962,9 @@ export function createEngine({
       micDeviceId: s.micDeviceId,
       monitor: s.monitor,
       recording: s.recording,
+      semitones: s.semitones,
+      camera: !!s.camera,
+      pitchLine: s.recording && s.line ? { points: s.line.points, key: s.line.key } : null,
       measuring: s.measuring,
       redo: redoStatus(),
       processing: s.processing > 0,
@@ -814,6 +982,8 @@ export function createEngine({
       takeMix: s.take?.mix ?? null,
       takeKey: s.take?.key ?? null,
       voiceVersion: s.take?.voiceVersion ?? 0,
+      video: s.take?.video ? { url: s.take.video.url, lead: s.take.video.lead } : null,
+      videoPending: !!s.take?.videoPending,
       canUndo: !!s.take?.undo.length,
       suggestedOffsetMs: s.take?.suggestedOffsetMs ?? 0,
       preview: {
@@ -829,6 +999,9 @@ export function createEngine({
     attach,
     detach,
     setTitle,
+    setSongKey,
+    setCamera,
+    setPanelOpen,
     openMic,
     setMonitor,
     setEffect,
