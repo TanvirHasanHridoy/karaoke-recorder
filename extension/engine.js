@@ -16,7 +16,7 @@
 // on playback and when rendering a download, so they can be changed after singing. The slow
 // parts run in a worker (worker.js). Every take is saved in the browser (takes.js).
 
-import { barLevels, concatChunks, encodeWav, peakLevel } from './audio-utils.js';
+import { MP3_KBPS, barLevels, concatChunks, encodeWav, peakLevel } from './audio-utils.js';
 import { buildVoiceChain, DEFAULT_PRESET } from './effects.js';
 import { renderTake, toBuffer } from './render.js';
 import { PreviewPlayer, DEFAULT_MIX } from './preview.js';
@@ -894,8 +894,8 @@ export function createEngine({
     const blob =
       format === 'video'
         ? await addSound(take.video, channels, take.sampleRate, mix.voiceOffsetMs)
-        : format === 'mp3'
-        ? (await work('mp3', { channels, sampleRate: take.sampleRate })).blob
+        : MP3_KBPS[format]
+        ? (await work('mp3', { channels, sampleRate: take.sampleRate, kbps: MP3_KBPS[format] })).blob
         : new Blob([encodeWav(channels, take.sampleRate)], { type: 'audio/wav' });
     if (s.urls[kind]) URL.revokeObjectURL(s.urls[kind]);
     const url = URL.createObjectURL(blob);
@@ -982,7 +982,7 @@ export function createEngine({
       takeMix: s.take?.mix ?? null,
       takeKey: s.take?.key ?? null,
       voiceVersion: s.take?.voiceVersion ?? 0,
-      video: s.take?.video ? { url: s.take.video.url, lead: s.take.video.lead } : null,
+      video: s.take?.video ? { url: s.take.video.url, lead: s.take.video.lead, bytes: s.take.video.blob.size } : null,
       videoPending: !!s.take?.videoPending,
       canUndo: !!s.take?.undo.length,
       suggestedOffsetMs: s.take?.suggestedOffsetMs ?? 0,

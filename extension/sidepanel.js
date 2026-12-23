@@ -4,6 +4,7 @@
 import { PRESETS, DEFAULT_PRESET, presetControls } from './effects.js';
 import { NOTE_NAMES, scaleOf } from './pitch.js';
 import { cameraRequest } from './video.js';
+import { downloadSize } from './audio-utils.js';
 
 const $ = (id) => document.getElementById(id);
 const el = Object.fromEntries(
@@ -16,7 +17,7 @@ const el = Object.fromEntries(
     'presets', 'reverb', 'reverbOut', 'echo', 'echoOut', 'warmth', 'warmthOut', 'brightness', 'brightnessOut', 'doubling', 'doublingOut',
     'pitchAmount', 'pitchAmountOut', 'pitchKey', 'keyNote', 'harmony', 'harmonyRow', 'harmonyVolume', 'harmonyVolumeOut',
     'redoBtn', 'undoBtn', 'part', 'partFill', 'partFrom', 'partTo', 'partLabel', 'redoGo', 'redoClose', 'redoCue', 'redoError', 'redoCancel',
-    'balanceBtn', 'balanceNote', 'noiseMode', 'noiseHint', 'savedList', 'savedNote', 'format',
+    'balanceBtn', 'balanceNote', 'noiseMode', 'noiseHint', 'savedList', 'savedNote', 'format', 'fileSize',
     'takeTitle', 'takeLength', 'takeWave', 'playBtn', 'playIcon', 'pauseIcon', 'seek', 'position', 'buildingNote',
     'musicVolume', 'musicVolumeOut', 'voiceVolume', 'voiceVolumeOut',
     'offset', 'offsetOut', 'measureBtn', 'measureNote',
@@ -189,7 +190,13 @@ for (const name of CONTROLS) el[name].addEventListener('input', onEffectChange);
 
 el.countdown.addEventListener('change', () => chrome.storage.local.set({ countdown: el.countdown.checked }));
 let savedFormat = 'mp3';
+function renderSize() {
+  const mb = downloadSize(el.format.value, status.takeDuration || 0, 48000, status.video?.bytes) / 1e6;
+  el.fileSize.textContent = `About ${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
+}
+
 el.format.addEventListener('change', () => {
+  renderSize();
   if (el.format.value === 'video') return; // only for takes that have one
   savedFormat = el.format.value;
   chrome.storage.local.set({ format: savedFormat });
@@ -1075,6 +1082,7 @@ function showNewTake() {
   takeWave = null;
   el.takeTitle.textContent = songName(status.takeTitle) || 'Untitled song';
   el.takeLength.textContent = formatTime(status.takeDuration);
+  renderSize();
   const fresh = !status.takeMix;
   if (fresh) {
     el.voiceVolume.value = el.musicVolume.value = 100;

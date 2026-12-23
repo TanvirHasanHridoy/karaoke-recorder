@@ -6,6 +6,7 @@
 // moment of the take. The video itself is never re-encoded: a download only gets the
 // finished sound added.
 
+import { VIDEO_SOUND_KBPS } from './audio-utils.js';
 import { makeClick } from './dsp.js';
 
 const library = () => import('./lib/mediabunny.js');
@@ -18,6 +19,10 @@ const TYPES = [
   'video/webm;codecs=vp9,opus',
   'video/webm;codecs=vp8,opus',
 ];
+
+// Enough for a singing person at 720p: on a webcam-like test picture, more than this made files
+// bigger but not better.
+const VIDEO_BITRATE = 1_200_000;
 
 export const cameraRequest = (deviceId) => ({
   width: { ideal: 1280 },
@@ -32,7 +37,7 @@ export function warmUp(cameraStream) {
   const mimeType = TYPES.find((t) => MediaRecorder.isTypeSupported(t));
   if (!mimeType) return;
   try {
-    const recorder = new MediaRecorder(cameraStream, { mimeType, videoBitsPerSecond: 2_500_000 });
+    const recorder = new MediaRecorder(cameraStream, { mimeType, videoBitsPerSecond: VIDEO_BITRATE });
     recorder.onstart = () => recorder.state !== 'inactive' && recorder.stop();
     recorder.start();
   } catch {}
@@ -52,7 +57,7 @@ export async function startVideo(ctx, cameraStream) {
   const [camera] = cameraStream.getVideoTracks();
   const recorder = new MediaRecorder(new MediaStream([camera, ...sound.stream.getAudioTracks()]), {
     mimeType,
-    videoBitsPerSecond: 2_500_000,
+    videoBitsPerSecond: VIDEO_BITRATE,
     audioBitsPerSecond: 128_000,
   });
   const chunks = [];
@@ -141,9 +146,9 @@ async function write(blob, { sound = null, end = Infinity } = {}) {
   output.addVideoTrack(video, { rotation: await track.getRotation() });
   let audio = null;
   if (sound) {
-    const options = { numberOfChannels: 2, sampleRate: sound.sampleRate, bitrate: 192_000 };
+    const options = { numberOfChannels: 2, sampleRate: sound.sampleRate, bitrate: VIDEO_SOUND_KBPS * 1000 };
     const aac = mp4 && (await lib.canEncodeAudio('aac', options));
-    audio = new lib.AudioBufferSource({ codec: aac ? 'aac' : 'opus', bitrate: 192_000 });
+    audio = new lib.AudioBufferSource({ codec: aac ? 'aac' : 'opus', bitrate: VIDEO_SOUND_KBPS * 1000 });
     output.addAudioTrack(audio);
   }
   await output.start();

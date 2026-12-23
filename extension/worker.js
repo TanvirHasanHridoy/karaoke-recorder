@@ -18,7 +18,7 @@ const jobs = {
   key: ({ left, right, sampleRate }) => ({ key: detectKey(left, right, sampleRate) }),
   load: (data) => (processor.load(data), {}),
   process: ({ settings }) => processor.process(settings),
-  mp3: ({ channels, sampleRate }) => ({ blob: new Blob(encodeMp3(channels, sampleRate), { type: 'audio/mpeg' }) }),
+  mp3: ({ channels, sampleRate, kbps }) => ({ blob: new Blob(encodeMp3(channels, sampleRate, { kbps }), { type: 'audio/mpeg' }) }),
 };
 
 // One job at a time, in order.

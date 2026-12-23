@@ -5,6 +5,7 @@ import createRNNWasmModule from '../extension/lib/rnnoise.js';
 import { createVoiceProcessor, removeNoiseAI, voiceKeyOf, VOICE_DEFAULTS } from '../extension/voice-processing.js';
 import { gather, loudness, singingParts } from '../extension/loudness.js';
 import { encodeMp3 } from '../extension/mp3.js';
+import { MP3_KBPS, downloadSize } from '../extension/audio-utils.js';
 import { detectPitch } from '../extension/pitch.js';
 import { sing, sr, rms, db, midiBetween } from './helpers/singer.js';
 
@@ -84,7 +85,16 @@ test('MP3 has the right size and starts with a frame header', () => {
   const x = sing([{ midi: 60, seconds: 5 }]);
   const parts = encodeMp3([x, x], sr);
   const bytes = parts.reduce((n, p) => n + p.length, 0);
-  assert.ok(Math.abs(bytes - 5 * 24000) < 3000, `${bytes} bytes`);
+  assert.ok(Math.abs(bytes - 5 * 16000) < 3000, `${bytes} bytes`);
   assert.equal(parts[0][0], 0xff);
   assert.equal(parts[0][1] & 0xe0, 0xe0);
+});
+
+test('MP3 files are as big as the panel says, and the normal one is a third smaller', () => {
+  const x = Float32Array.from({ length: sr * 5 }, (_, i) => 0.3 * Math.sin((2 * Math.PI * 440 * i) / sr));
+  const size = (format) => encodeMp3([x, x], sr, { kbps: MP3_KBPS[format] }).reduce((n, p) => n + p.length, 0);
+  for (const format of ['mp3', 'mp3-high']) {
+    assert.ok(Math.abs(size(format) / downloadSize(format, 5, sr) - 1) < 0.03, format);
+  }
+  assert.ok(size('mp3') < size('mp3-high') * 0.7);
 });
